@@ -226,7 +226,7 @@ void opal2_state_init(opal2_state_t *state,
      * SID starts equal to MSID per TCG OPAL SSC 2.01 §3.2.2.
      * ---------------------------------------------------------------- */
     state->msid_raw_len = OPAL2_PIN_MAX_LEN;
-    opal2_random_bytes(state->msid_raw, OPAL2_PIN_MAX_LEN);
+    opal2_random_msid(state->msid_raw, OPAL2_PIN_MAX_LEN);
     /* The C_PIN_MSID credential is the raw MSID itself.  Hosts read it via
      * Get(C_PIN_MSID) and then present it verbatim to take ownership. */
     memcpy(state->msid_hash, state->msid_raw, OPAL2_PIN_HASH_LEN);

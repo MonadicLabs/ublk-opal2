@@ -244,7 +244,7 @@ static opal2_status_t handle_revert(opal2_state_t   *state,
     }
 
     /* New random MSID; SID returns to the MSID value (OPAL SSC §5.1.2.2.1). */
-    opal2_random_bytes(state->msid_raw, OPAL2_PIN_MAX_LEN);
+    opal2_random_msid(state->msid_raw, OPAL2_PIN_MAX_LEN);
     state->msid_raw_len = OPAL2_PIN_MAX_LEN;
     memcpy(state->msid_hash, state->msid_raw, OPAL2_PIN_HASH_LEN);
 

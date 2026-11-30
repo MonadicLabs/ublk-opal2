@@ -124,6 +124,16 @@ void opal2_random_bytes(uint8_t *buf, size_t len)
     gcry_randomize(buf, len, GCRY_STRONG_RANDOM);
 }
 
+void opal2_random_msid(uint8_t *buf, size_t len)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    uint8_t rnd[64];
+    if (len > sizeof(rnd)) len = sizeof(rnd);
+    opal2_random_bytes(rnd, len);
+    for (size_t i = 0; i < len; i++)
+        buf[i] = (uint8_t)hex[rnd[i] & 0x0F];
+}
+
 void opal2_gen_mek(uint8_t mek_out[OPAL2_MEK_LEN])
 {
     opal2_random_bytes(mek_out, OPAL2_MEK_LEN);

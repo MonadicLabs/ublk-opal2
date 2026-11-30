@@ -283,6 +283,27 @@ opal2_status_t opal2_engine_if_send(opal2_engine_t *eng,
     tcg_reader_t r;
     tcg_reader_init(&r, payload, payload_len);
 
+    /* EndSession: the host closes the session with a bare END_SESSION (0xFA)
+     * token (TCG Core §5.2.4).  Release the slot and echo 0xFA in a ComPacket;
+     * without this the session table fills up and later StartSessions fail. */
+    if (tcg_reader_peek(&r) == TCG_TOK_END_SESSION) {
+        uint8_t resp[16];
+        size_t  resp_len = 0;
+        (void)sm_handle_close_session(hsn, tsn, resp, sizeof(resp), &resp_len);
+        if (resp_len == 0) {            /* unknown session: still answer with 0xFA */
+            tcg_writer_t w;
+            tcg_writer_init(&w, resp, sizeof(resp));
+            tcg_write_end_session(&w);
+            resp_len = tcg_writer_size(&w);
+        }
+        eng->pending_len = compacket_build(eng->pending_resp, sizeof(eng->pending_resp),
+                                           tsn, hsn, seq + 1, resp, resp_len);
+        eng->pending_secp = secp;
+        eng->pending_spsp = spsp;
+        pthread_mutex_unlock(&eng->lock);
+        return eng->pending_len ? OPAL2_OK : OPAL2_ERROR_RESPONSE_TOO_LARGE;
+    }
+
     tcg_token_t tok;
     if (!tcg_read_token(&r, &tok) || tok.type != TCG_TOK_CALL) {
         eng->pending_len = write_error_response(eng->pending_resp,

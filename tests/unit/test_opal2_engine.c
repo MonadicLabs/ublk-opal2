@@ -812,6 +812,74 @@ TEST(nvme_frontend)
     engine_teardown();
 }
 
+
+/* ================================================================== */
+/* Regressions found by running the real sedutil-cli against the engine  */
+/* ================================================================== */
+
+/* The host ends a session with a bare END_SESSION token. The engine must release the
+ * slot (the other tests call session_close() directly, which hid that nothing ever did)
+ * and answer with a framed ComPacket echoing 0xFA, otherwise sedutil prints
+ * "EndSession Failed" and the session table eventually fills up. */
+static int end_session_on_wire(uint32_t hsn, uint32_t tsn)
+{
+    uint8_t payload[8], frame[OPAL2_MAX_COMPACKET];
+    tcg_writer_t w;
+    tcg_writer_init(&w, payload, sizeof(payload));
+    tcg_write_end_session(&w);
+    size_t n = compacket_build(frame, sizeof(frame), tsn, hsn, 0, payload, tcg_writer_size(&w));
+    return exchange(frame, n);
+}
+
+TEST(end_session_releases_slot_and_replies_framed)
+{
+    engine_setup();
+    const uint32_t HSN = 300;
+    uint32_t tsn = 0;
+
+    CHECK_EQ(open_session(HSN, UID_ADMIN_SP, NULL, 0, NULL, &tsn), 0);
+    CHECK(session_find(HSN, tsn) != NULL);
+
+    CHECK_EQ(end_session_on_wire(HSN, tsn), 0);
+    size_t plen = 0;
+    const uint8_t *p = resp_payload(&plen);          /* NULL if the reply is not a valid ComPacket */
+    CHECK(p != NULL);
+    CHECK(p != NULL && plen >= 1 && p[0] == TCG_TOK_END_SESSION);
+    CHECK(session_find(HSN, tsn) == NULL);
+
+    /* More open/end cycles than there are slots: must never run out */
+    for (int i = 0; i < OPAL2_MAX_SESSIONS * 3; i++) {
+        CHECK_EQ(open_session(HSN + 1 + i, UID_ADMIN_SP, NULL, 0, NULL, &tsn), 0);
+        CHECK_EQ(end_session_on_wire(HSN + 1 + i, tsn), 0);
+    }
+    engine_teardown();
+}
+
+/* Real drives report a printable MSID; hosts treat it as text. */
+TEST(msid_is_printable)
+{
+    for (int i = 0; i < 50; i++) {
+        engine_setup();
+        for (int k = 0; k < g_state.msid_raw_len; k++) {
+            uint8_t c = g_state.msid_raw[k];
+            CHECK((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'));
+        }
+        CHECK_EQ(g_state.msid_raw_len, OPAL2_PIN_MAX_LEN);
+        engine_teardown();
+    }
+}
+
+/* Method UIDs as defined by the TCG spec / used by sedutil (DtaLexicon.h). */
+TEST(method_uids_match_the_spec)
+{
+    static const uint8_t activate[8] = {0, 0, 0, 0x06, 0, 0, 0x02, 0x03};
+    static const uint8_t revert[8]   = {0, 0, 0, 0x06, 0, 0, 0x02, 0x02};
+    static const uint8_t erase[8]    = {0, 0, 0, 0x06, 0, 0, 0x08, 0x03};
+    CHECK(memcmp(UID_M_ACTIVATE, activate, 8) == 0);
+    CHECK(memcmp(UID_M_REVERT, revert, 8) == 0);
+    CHECK(memcmp(UID_M_ERASE, erase, 8) == 0);
+}
+
 /* ================================================================== */
 /* main                                                                 */
 /* ================================================================== */
@@ -831,6 +899,9 @@ int main(void)
     RUN(properties);
     RUN(pba_full_flow);
     RUN(nvme_frontend);
+    RUN(end_session_releases_slot_and_replies_framed);
+    RUN(msid_is_printable);
+    RUN(method_uids_match_the_spec);
 
     unlink(g_state_path);
     char tmp[160];

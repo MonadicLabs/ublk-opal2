@@ -73,6 +73,13 @@ bool opal2_store_credential(uint8_t out[OPAL2_PIN_HASH_LEN],
 void opal2_random_bytes(uint8_t *buf, size_t len);
 
 /*
+ * opal2_random_msid — fill buf with len random printable ASCII characters
+ * (upper-case hex digits).  Real drives ship a printable MSID; hosts such as
+ * sedutil-cli handle it as a text credential, which raw random bytes break.
+ */
+void opal2_random_msid(uint8_t *buf, size_t len);
+
+/*
  * opal2_gen_mek — generate a fresh AES-256 Media Encryption Key.
  *
  * Equivalent to opal2_random_bytes(mek_out, 32) but named explicitly for
