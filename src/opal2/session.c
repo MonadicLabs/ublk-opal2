@@ -21,6 +21,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "crypto.h"
+
 /* ================================================================== */
 /* Internal helpers — big-endian I/O                                   */
 /* ================================================================== */
@@ -91,10 +93,10 @@ uint8_t tcg_reader_get_byte(tcg_reader_t *r)
  *   0b00xxxxxx = tiny unsigned  (val = byte & 0x3F)
  *   0b01xxxxxx = tiny signed    (val = sign-extend byte[5:0])
  *
- * Short atom  0b10xxxxxxx (0x80–0xBF):
+ * Short atom  0b10xxxxxx (0x80–0xBF):
  *   bits[3:0] = length (0–15 bytes follow)
- *   bit[4]    = byte-string (1) vs integer (0)
- *   bit[5]    = signed (1) vs unsigned (0) — only for integer atoms
+ *   bit[5]    = byte-string (1) vs integer (0)
+ *   bit[4]    = signed (1) vs unsigned (0) — only for integer atoms
  *
  * Medium atom 0b110xxxxx (0xC0–0xDF):
  *   bit[4]    = byte-string / integer
@@ -138,8 +140,10 @@ bool tcg_read_token(tcg_reader_t *r, tcg_token_t *tok)
     /* ---- Short atom  0b10xxxxxx ---- */
     if ((b & 0xC0) == 0x80) {
         size_t   length    = b & 0x0F;
-        bool     is_bytes  = (b & 0x10) != 0;
-        bool     is_signed = (b & 0x20) != 0;
+        /* TCG Core §3.2.2: bit5 = byte string, bit4 = signed.
+         * (sedutil encodes byte strings as 0xA0|len and uints as 0x80|len.) */
+        bool     is_bytes  = (b & 0x20) != 0;
+        bool     is_signed = (b & 0x10) != 0;
 
         if (r->pos + length > r->len)
             return false; /* truncated */
@@ -295,6 +299,61 @@ bool tcg_skip_to_end_list(tcg_reader_t *r)
     return true;
 }
 
+/* TCG Core v2.01 §5.1.3 — Set: locate the Values list */
+bool tcg_enter_values_list(tcg_reader_t *r)
+{
+    while (!tcg_reader_done(r)) {
+        uint8_t b = tcg_reader_peek(r);
+        if (b == TCG_TOK_END_LIST)
+            return false;
+
+        if (b == TCG_TOK_START_LIST) {
+            /* e.g. a Where wrapper: discard it */
+            tcg_token_t tok;
+            tcg_read_token(r, &tok);
+            if (!tcg_skip_to_end_list(r))
+                return false;
+            continue;
+        }
+
+        if (b != TCG_TOK_START_NAME) {
+            tcg_token_t tok;
+            if (!tcg_read_token(r, &tok))
+                return false;
+            continue;
+        }
+
+        tcg_reader_get_byte(r); /* START_NAME */
+
+        tcg_token_t key;
+        if (!tcg_read_token(r, &key))
+            return false;
+
+        bool is_values =
+            (key.is_uint && key.uint_val == 0x01) ||
+            (key.is_bytes && key.bytes_len == 6 &&
+             memcmp(key.bytes_val, "Values", 6) == 0);
+
+        tcg_token_t val;
+        if (!tcg_read_token(r, &val))
+            return false;
+
+        if (is_values && val.type == TCG_TOK_START_LIST) {
+            /* Reader now points at the first named entry. */
+            return true;
+        }
+
+        if (val.type == TCG_TOK_START_LIST) {
+            if (!tcg_skip_to_end_list(r))
+                return false;
+        }
+
+        if (tcg_reader_peek(r) == TCG_TOK_END_NAME)
+            tcg_reader_get_byte(r);
+    }
+    return false;
+}
+
 /* ================================================================== */
 /* TCG writer                                                           */
 /* ================================================================== */
@@ -400,7 +459,7 @@ bool tcg_write_uint(tcg_writer_t *w, uint64_t val)
  * TCG Core v2.01 §3.2.2 — byte-string atom encoding
  *
  * Short  (len  < 16):   0xA0|len, data
- *   0b10_1_0_LLLL — bit4=1 → bytes
+ *   0b10_1_0_LLLL — bit5=1 → bytes
  * Medium (len  < 2048): 0xD0|(len>>8), len&0xFF, data
  *   0b110_1_0_HH, LL — bit4=1 → bytes
  * Long   (len >= 2048): 0xE2, 3-byte BE length, data
@@ -595,6 +654,11 @@ void session_close(uint32_t tsn)
     }
 }
 
+void session_close_all(void)
+{
+    memset(g_sessions, 0, sizeof(g_sessions));
+}
+
 /* ================================================================== */
 /* ComPacket / Packet / SubPacket framing                               */
 /* ================================================================== */
@@ -684,7 +748,10 @@ size_t compacket_build(uint8_t *out_buf, size_t out_cap,
 
     /* --- ComPacket header --- */
     opal2_compacket_t *cp = (opal2_compacket_t *)out_buf;
-    put_be16((uint8_t *)&cp->comid,    OPAL2_COMID);
+    /* ComID occupies the first two bytes after the reserved word, matching
+     * the on-wire layout used by sedutil and TCG Core §3.3.3. */
+    put_be16((uint8_t *)&cp->extended_comid, OPAL2_COMID);
+    put_be16((uint8_t *)&cp->comid, 0);
     put_be32((uint8_t *)&cp->length,
              (uint32_t)(PACKET_HDR_SIZE + SUBPACKET_HDR_SIZE + padded));
 
@@ -720,8 +787,63 @@ size_t compacket_build(uint8_t *out_buf, size_t out_cap,
 static const uint8_t UID_SM_BYTES[8]          = UID_SM;
 static const uint8_t UID_ADMIN_SP_BYTES[8]    = UID_ADMIN_SP;
 static const uint8_t UID_LOCKING_SP_BYTES[8]  = UID_LOCKING_SP;
+static const uint8_t UID_SID_BYTES[8]         = UID_SID;
+static const uint8_t UID_PSID_BYTES[8]        = UID_PSID;
+static const uint8_t UID_ADMIN1_BYTES[8]      = UID_ADMIN1;
+static const uint8_t UID_BM0_BYTES[8]         = UID_BM0;
+static const uint8_t UID_ERASEM_BYTES[8]      = UID_ERASEM;
+static const uint8_t UID_CPIN_SID_BYTES[8]    = UID_C_PIN_SID;
+static const uint8_t UID_CPIN_MSID_BYTES[8]   = UID_C_PIN_MSID;
+static const uint8_t UID_CPIN_ADMIN1_BYTES[8] = UID_C_PIN_ADMIN1;
+static const uint8_t UID_CPIN_BM0_BYTES[8]    = UID_C_PIN_BM0;
+static const uint8_t UID_CPIN_ERASEM_BYTES[8] = UID_C_PIN_ERASEM;
 static const uint8_t UID_M_STARTSESSION_BYTES[8] = UID_M_STARTSESSION;
-static const uint8_t UID_M_PROPERTIES_BYTES[8]   = UID_M_PROPERTIES;
+
+/*
+ * resolve_start_authority — map an SP + authority UID to the stored
+ * credential that the host must present in the StartSession HostChallenge.
+ *
+ * Returns the credential pointer, or NULL if the authority is unknown.
+ * *is_psid is set when the presented challenge is the clear-text PSID which
+ * must be hashed before comparison.
+ */
+static const uint8_t *resolve_start_authority(const opal2_state_t *state,
+                                               const uint8_t spid[8],
+                                               const uint8_t auth[8],
+                                               bool *is_psid)
+{
+    *is_psid = false;
+
+    if (memcmp(spid, UID_ADMIN_SP_BYTES, 8) == 0) {
+        if (memcmp(auth, UID_SID_BYTES, 8) == 0 ||
+            memcmp(auth, UID_CPIN_SID_BYTES, 8) == 0 ||
+            memcmp(auth, UID_ADMIN_SP_BYTES, 8) == 0)
+            return state->sid_hash;
+        if (memcmp(auth, UID_CPIN_MSID_BYTES, 8) == 0)
+            return state->msid_hash;
+        if (memcmp(auth, UID_PSID_BYTES, 8) == 0) {
+            *is_psid = true;
+            return state->psid_hash;
+        }
+        return NULL;
+    }
+
+    if (memcmp(spid, UID_LOCKING_SP_BYTES, 8) == 0) {
+        if (memcmp(auth, UID_ADMIN1_BYTES, 8) == 0 ||
+            memcmp(auth, UID_CPIN_ADMIN1_BYTES, 8) == 0 ||
+            memcmp(auth, UID_LOCKING_SP_BYTES, 8) == 0)
+            return state->admin1_hash;
+        if (memcmp(auth, UID_BM0_BYTES, 8) == 0 ||
+            memcmp(auth, UID_CPIN_BM0_BYTES, 8) == 0)
+            return state->bm0_hash;
+        if (memcmp(auth, UID_ERASEM_BYTES, 8) == 0 ||
+            memcmp(auth, UID_CPIN_ERASEM_BYTES, 8) == 0)
+            return state->erase_hash;
+        return NULL;
+    }
+
+    return NULL;
+}
 
 /* ------------------------------------------------------------------ */
 /* sm_handle_start_session                                              */
@@ -788,20 +910,51 @@ opal2_status_t sm_handle_start_session(tcg_reader_t  *r,
         return OPAL2_ERROR_INVALID_PARAM;
     /* uint write_flag = (uint)tok.uint_val; — not used currently */
 
-    /* Skip any optional named parameters (HostChallenge, HostExchAuth, etc.) */
+    /* Optional named parameters: HostChallenge and HostSigningAuthority.
+     * sedutil authenticates the authority directly in StartSession, so we
+     * must verify the challenge here rather than requiring a separate
+     * Authenticate method afterwards. */
+    const uint8_t *challenge     = NULL;
+    size_t         challenge_len = 0;
+    uint8_t        sign_auth[8];
+    bool           have_auth     = false;
+
     while (!tcg_reader_done(r)) {
         uint8_t next = tcg_reader_peek(r);
         if (next == TCG_TOK_END_LIST)
             break;
-        if (next == TCG_TOK_START_NAME) {
-            /* consume START_NAME, name key, value, END_NAME */
-            tcg_read_token(r, &tok);  /* START_NAME */
-            tcg_read_token(r, &tok);  /* name key   */
-            tcg_read_token(r, &tok);  /* value      */
-            tcg_read_token(r, &tok);  /* END_NAME   */
-        } else {
+        if (next != TCG_TOK_START_NAME) {
             tcg_read_token(r, &tok);  /* unexpected — skip */
+            continue;
         }
+
+        tcg_reader_get_byte(r);       /* START_NAME */
+
+        tcg_token_t key, val;
+        if (!tcg_read_token(r, &key) || !tcg_read_token(r, &val))
+            return OPAL2_ERROR_INVALID_PARAM;
+
+        bool is_challenge =
+            (key.is_uint && key.uint_val == 0x00) ||
+            (key.is_bytes && key.bytes_len == 13 &&
+             memcmp(key.bytes_val, "HostChallenge", 13) == 0);
+        bool is_authority =
+            (key.is_uint && key.uint_val == 0x03) ||
+            (key.is_bytes && key.bytes_len == 20 &&
+             memcmp(key.bytes_val, "HostSigningAuthority", 20) == 0);
+
+        if (is_challenge && val.is_bytes) {
+            challenge     = val.bytes_val;
+            challenge_len = val.bytes_len;
+        } else if (is_authority && val.is_bytes && val.bytes_len == 8) {
+            memcpy(sign_auth, val.bytes_val, 8);
+            have_auth = true;
+        }
+
+        if (val.type == TCG_TOK_START_LIST)
+            tcg_skip_to_end_list(r);
+        if (tcg_reader_peek(r) == TCG_TOK_END_NAME)
+            tcg_reader_get_byte(r);
     }
 
     /* Consume the closing END_LIST */
@@ -820,10 +973,44 @@ opal2_status_t sm_handle_start_session(tcg_reader_t  *r,
         state->lifecycle != LIFECYCLE_LOCKING_SP_ACTIVE)
         return OPAL2_ERROR_SP_DISABLED;
 
+    /* Verify the HostChallenge against the signing authority, if supplied. */
+    bool start_authenticated = false;
+    if (challenge != NULL && have_auth) {
+        bool is_psid = false;
+        const uint8_t *expected =
+            resolve_start_authority(state, spid, sign_auth, &is_psid);
+
+        bool ok = false;
+        if (expected != NULL) {
+            if (is_psid) {
+                uint8_t h[OPAL2_PIN_HASH_LEN];
+                opal2_hash_pin(challenge, challenge_len, h);
+                ok = opal2_verify_pin(h, sizeof(h), expected);
+            } else {
+                ok = opal2_verify_pin(challenge, challenge_len, expected);
+            }
+        }
+
+        if (!ok) {
+            uint8_t ep[64];
+            tcg_writer_t ew;
+            tcg_writer_init(&ew, ep, sizeof(ep));
+            tcg_write_eod(&ew, METHOD_STATUS_NOT_AUTHORIZED);
+            size_t elen = tcg_writer_size(&ew);
+            if (elen <= out_cap) {
+                memcpy(out_buf, ep, elen);
+                *out_len = elen; /* payload only; engine adds framing */
+            }
+            return OPAL2_ERROR_AUTH;
+        }
+        start_authenticated = true;
+    }
+
     /* Open a session slot */
     opal2_session_t *sess = session_open(hsn, spid);
     if (!sess)
         return OPAL2_ERROR_NO_SESSIONS_AVL;
+    sess->authenticated = start_authenticated;
 
     /* Build SyncSession payload */
     uint8_t payload[256];
@@ -844,17 +1031,14 @@ opal2_status_t sm_handle_start_session(tcg_reader_t  *r,
     /* EOD + status SUCCESS */
     tcg_write_eod(&w, METHOD_STATUS_SUCCESS);
 
+    /* The engine adds ComPacket/Packet/SubPacket framing; emit payload only. */
     size_t payload_len = tcg_writer_size(&w);
-
-    size_t frame_len = compacket_build(out_buf, out_cap,
-                                       sess->tsn, hsn, sess->seq,
-                                       payload, payload_len);
-    if (frame_len == 0) {
+    if (payload_len > out_cap) {
         session_close(sess->tsn);
         return OPAL2_ERROR_RESPONSE_TOO_LARGE;
     }
-
-    *out_len = frame_len;
+    memcpy(out_buf, payload, payload_len);
+    *out_len = payload_len;
     return OPAL2_OK;
 }
 
@@ -907,6 +1091,7 @@ opal2_status_t sm_handle_properties(tcg_reader_t *r,
                                      size_t        out_cap,
                                      size_t       *out_len)
 {
+    (void)hsn;
     *out_len = 0;
 
     /* Skip optional host properties list — we don't negotiate */
@@ -947,15 +1132,11 @@ opal2_status_t sm_handle_properties(tcg_reader_t *r,
     tcg_write_eod(&w, METHOD_STATUS_SUCCESS);
 
     size_t payload_len = tcg_writer_size(&w);
-
-    /* Properties calls happen before session establishment: TSN=0, seq=0 */
-    size_t frame_len = compacket_build(out_buf, out_cap,
-                                       0, hsn, 0,
-                                       payload, payload_len);
-    if (frame_len == 0)
+    if (payload_len > out_cap)
         return OPAL2_ERROR_RESPONSE_TOO_LARGE;
 
-    *out_len = frame_len;
+    memcpy(out_buf, payload, payload_len);
+    *out_len = payload_len;
     return OPAL2_OK;
 }
 
@@ -990,15 +1171,13 @@ opal2_status_t sm_handle_close_session(uint32_t  hsn,
     tcg_writer_init(&w, payload, sizeof(payload));
     tcg_write_end_session(&w); /* 0xFA */
 
-    uint32_t seq = sess->seq;
     session_close(tsn); /* release slot before building response */
 
-    size_t frame_len = compacket_build(out_buf, out_cap,
-                                       tsn, hsn, seq,
-                                       payload, tcg_writer_size(&w));
-    if (frame_len == 0)
+    size_t payload_len = tcg_writer_size(&w);
+    if (payload_len > out_cap)
         return OPAL2_ERROR_RESPONSE_TOO_LARGE;
 
-    *out_len = frame_len;
+    memcpy(out_buf, payload, payload_len);
+    *out_len = payload_len;
     return OPAL2_OK;
 }

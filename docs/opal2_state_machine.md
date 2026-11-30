@@ -11,11 +11,15 @@ references and their corresponding `sedutil-cli` commands.
 The OPAL2 engine tracks three lifecycle states defined in `opal2_lifecycle_t`
 (`src/opal2/opal2_types.h`):
 
-| Value | Name | Meaning |
-|---|---|---|
-| 0 | `Manufactured-Inactive` | Factory fresh; Admin SP active, Locking SP inactive |
-| 1 | `Manufactured` | Admin SP activated; Locking SP still inactive |
-| 2 | `Locking-SP-Active` | Both SPs active; full locking and MBR features available |
+| Internal | Wire value | Name | Meaning |
+|---|---|---|---|
+| 0 | 8 | `Manufactured-Inactive` | Factory fresh; Locking SP inactive |
+| 1 | 9 | `Manufactured` | Locking SP in its normal active state |
+| 2 | 9 | `Locking-SP-Active` | Both SPs active; full locking and MBR features available |
+
+Internal values are used in `.opal2state`; the wire value is what
+`Get LifeCycleState` reports (OPAL SSC v2.30 Table 49). sedutil checks for
+`8` before activating the Locking SP.
 
 ### Full lifecycle diagram
 
@@ -130,11 +134,11 @@ cover sub-regions.
 
 | Action | sedutil-cli command | IF-SEND target |
 |---|---|---|
-| Enable locking | `--setlockingrange 0 on <pw>` | Locking SP: Set [ReadLockEnabled=1, WriteLockEnabled=1] |
-| Disable locking | `--setlockingrange 0 off <pw>` | Locking SP: Set [ReadLockEnabled=0, WriteLockEnabled=0] |
-| Lock | `--setlockingrange 0 lk` | Locking SP: Set [ReadLocked=1, WriteLocked=1] |
-| Unlock (R+W) | `--setlockingrange 0 RW <pw>` | Locking SP: Authenticate + Set [ReadLocked=0, WriteLocked=0] |
-| Unlock (Read) | `--setlockingrange 0 RO <pw>` | Locking SP: Authenticate + Set [ReadLocked=0] |
+| Enable locking | `--enablelockingrange 0 <pw>` | Locking SP: Set [ReadLockEnabled=1, WriteLockEnabled=1] |
+| Disable locking | `--disableLockingrange 0 <pw>` | Locking SP: Set [ReadLockEnabled=0, WriteLockEnabled=0] |
+| Lock | `--setlockingrange 0 lk [pw]` | Locking SP: Set [ReadLocked=1, WriteLocked=1] |
+| Unlock (R+W) | `--setlockingrange 0 RW <pw>` | Locking SP: Set [ReadLocked=0, WriteLocked=0] |
+| Unlock (Read) | `--setlockingrange 0 RO <pw>` | Locking SP: Set [ReadLocked=0, WriteLocked=1] |
 
 ---
 
@@ -177,8 +181,7 @@ is gated by two independent flags: `mbr_enable` and `mbr_done`.
            │                                                                  │
            │  Any lock event (Set ReadLocked=true or WriteLocked=true)       │
            │  locking_sp.c: state.mbr_done = false                          │
-           │                opal2_commit_state()                             │
-           │                shadow_mbr_on_lock()                             │
+           │                opal2_state_save() (atomic CBOR commit)         │
            │  TCG OPAL SSC §4.3.6.2 (MBRDone auto-reset on lock)           │
            └──────────────────────────────────────────────────────────────────┘
 
@@ -208,23 +211,31 @@ and EraseMaster are changed in the Locking SP.
          │  Set [UID_C_PIN_xxx, Values = [3 = new_pin_bytes]]
          │  TCG Core §5.3.6
          ▼
-  opal2_commit_state()   ← flush new hash to .opal2state
+  opal2_state_save()     ← atomically persist the new credential
          │
          │  CloseSession (EndSession token)
          ▼
   Session closed
 ```
 
-PIN hashing:
+Credentials are zero-padded to 32 bytes.  Revert and RevertSP abort all open
+sessions (the session table is cleared).
 
-The engine never stores PINs in the clear.  All stored values are
-`SHA-256(pin_bytes)`.  Verification is done with `opal2_verify_pin()` which
-uses a constant-time comparison to prevent timing attacks.
+Credential storage:
+
+The host (sedutil) hashes the passphrase with PBKDF2-HMAC-SHA1 and sends the
+resulting 32-byte credential.  The TPer stores that credential verbatim and
+compares directly; it must not hash it a second time.
 
 ```
-Store:  SHA-256(pin) → state.sid_hash   (or admin1_hash, bm0_hash, etc.)
-Verify: SHA-256(attempt) == stored_hash  (constant-time)
+Host:   PBKDF2(passphrase, serial, 75000, 32) → HostChallenge
+Store:  credential bytes → state.sid_hash (or admin1_hash, bm0_hash, ...)
+Verify: constant-time compare(HostChallenge, stored credential)
 ```
+
+The raw MSID is returned by Get C_PIN_MSID and presented verbatim during take
+ownership.  PSID is the exception: the operator enters it in the clear, so the
+engine compares `SHA-256(PSID)` with `psid_hash`.
 
 ---
 
@@ -276,9 +287,8 @@ Each TCG session follows the same open → use → close lifecycle.
 ### Control session (pre-StartSession)
 
 Before any `StartSession`, the host may call `Properties` on the Session
-Manager (`SmUID`) using TSN=0 / HSN=any.  This is used by `sedutil-cli
---query` to negotiate ComPacket sizes.  The response is assembled by
-`sm_handle_properties()` in `session.c`.
+Manager (`SmUID`) using TSN=0 / HSN=any.  This is used to negotiate ComPacket
+sizes.  The response is assembled by the Properties handler in `admin_sp.c`.
 
 ---
 
@@ -303,8 +313,8 @@ The engine returns method-level status in every `EndOfData` token.
 
 - TCG Storage Architecture Core Specification v2.01 — session model, token
   encoding, ComPacket framing (§3.2, §3.3, §5.1–5.3)
-- TCG Storage Security Subsystem Class: OPAL v2.01 — lifecycle (§3.3),
-  locking (§4.3), MBR shadow (§4.4), PSID (§3.5)
+- TCG Storage Security Subsystem Class: OPAL v2.30 — lifecycle (§5.2),
+  locking (§4.3), MBR shadow (§4.3.5), PSID
 - TCG Storage Interface Interactions Specification v1.08 — IF-SEND / IF-RECV
   NVMe binding (§3.3.6, §3.3.7)
 - `src/opal2/opal2_types.h` — enum definitions, UIDs, status codes

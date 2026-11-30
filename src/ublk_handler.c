@@ -1,280 +1,401 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * ublk_handler.c — ublksrv queue handler
+ * ublk_handler.c — ublksrv I/O frontend for ublk-opal2
  *
- * Registers an I/O callback with libublksrv and services UBLK_IO_OP_READ,
- * UBLK_IO_OP_WRITE, and UBLK_IO_OP_FLUSH operations via the shadow_mbr
- * layer.
+ * Creates a ublk block device backed by the real store and services block
+ * READ / WRITE / FLUSH / DISCARD operations.  READs go through the shadow
+ * MBR remap layer (shadow_mbr_read); WRITEs always target the real store.
  *
- * NVMe Security Send/Receive (opcode 0x81/0x82) interception
- * ──────────────────────────────────────────────────────────
- * Full NVMe passthrough requires ublksrv + kernel support that may not be
- * present in all builds.  When HAVE_UBLK_NVME_PASSTHROUGH is defined (set
- * by the build system when the required headers are available), the handler
- * inspects the raw NVMe command opcode and routes Security Send/Receive to
- * nvme_passthrough.c.  Without that macro the Security commands are not
- * intercepted here; a higher-level shim (CUSE, nbd) would be needed.
+ * This module implements the current libublksrv target API:
+ *   - one pthread per hardware queue, each running ublksrv_process_io()
+ *   - a ublksrv_tgt_type with init_tgt / handle_io_async callbacks
  *
- * References:
- *   libublksrv https://github.com/ming1/ubdsrv
- *   NVMe Base Specification 2.0 §5.24, §5.25
- *   CLAUDE.md §Architecture
+ * Note on NVMe passthrough: a ublk device carries block I/O only, not NVMe
+ * Admin commands.  The OPAL2 engine is therefore driven through the engine
+ * API (see nvme_passthrough.c); exposing it to sedutil requires a transport
+ * that supports Security Send/Receive (e.g. an NVMe target), not ublk.
  */
+
+#define _GNU_SOURCE
 
 #include "ublk_handler.h"
-#include "nvme_passthrough.h"
 #include "shadow_mbr.h"
 
-#include <stdint.h>
-#include <stdbool.h>
-#include <inttypes.h>
-#include <string.h>
 #include <errno.h>
+#include <inttypes.h>
+#include <grp.h>
+#include <pthread.h>
+#include <pwd.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
 
-/*
- * Pull in the libublksrv API.  The library is expected to be installed
- * system-wide; the header path is provided by CMakeLists.txt via the
- * target_include_directories for ublk-opal2.
- */
 #include <ublksrv.h>
+#include <ublk_cmd.h>
 
 /* ------------------------------------------------------------------ */
-/* Internal per-queue context                                           */
+/* Global state                                                         */
 /* ------------------------------------------------------------------ */
 
-/*
- * queue_ctx_t — private data attached to each ublksrv queue via
- * ublksrv_queue_info.data.
- *
- * A pointer to the shared ublk_handler_ctx_t lives here so that the
- * callback can reach shadow_mbr, opal2_state, etc. without globals.
- */
+static ublk_handler_ctx_t        *g_hctx;
+static struct ublksrv_ctrl_dev   *g_ctrl_dev;
+static volatile sig_atomic_t      g_stop;
+
+/* ------------------------------------------------------------------ */
+/* Queue threads                                                        */
+/* ------------------------------------------------------------------ */
+
 typedef struct {
-    ublk_handler_ctx_t *hctx;
-} queue_ctx_t;
+    const struct ublksrv_dev *dev;
+    int                       qid;
+    pthread_t                 thread;
+} queue_info_t;
 
 /* ------------------------------------------------------------------ */
-/* I/O buffer helpers                                                   */
+/* I/O handlers                                                         */
 /* ------------------------------------------------------------------ */
 
-/*
- * get_io_buf — return a pointer to the io_uring-mapped buffer for the
- * given tag within a queue.
- *
- * libublksrv maps a contiguous buffer region at device creation time;
- * ublksrv_queue_io_buf_addr() locates the start of the buffer for one I/O
- * tag.
- */
-static inline void *get_io_buf(const struct ublksrv_queue *q, unsigned int tag)
+static void *io_buf(const struct ublk_io_data *data)
 {
-    return (void *)ublksrv_queue_io_buf_addr(q, tag);
+    /* ublk provides a per-tag buffer in our address space. */
+    return (void *)(uintptr_t)data->iod->addr;
 }
 
-/* ------------------------------------------------------------------ */
-/* I/O completion helper                                                */
-/* ------------------------------------------------------------------ */
-
-static void complete_io(const struct ublksrv_queue *q,
-                         int                         tag,
-                         int                         result)
+static void complete(const struct ublksrv_queue *q, int tag, int rc)
 {
-    ublksrv_complete_io(q, (unsigned)tag, result);
+    ublksrv_complete_io(q, (unsigned)tag, rc);
 }
-
-/* ------------------------------------------------------------------ */
-/* Per-operation handlers                                               */
-/* ------------------------------------------------------------------ */
 
 static void handle_read(const struct ublksrv_queue *q,
-                         int                         tag,
-                         const struct ublk_io_desc  *iod,
-                         ublk_handler_ctx_t         *hctx)
+                        const struct ublk_io_data *data)
 {
-    uint64_t start_lba = iod->start_sector;
-    uint32_t nr_lba    = iod->nr_sectors;
-    void    *buf       = get_io_buf(q, (unsigned)tag);
-
-    if (hctx->verbose) {
-        fprintf(stderr, "[ublk] READ  lba=%"PRIu64" n=%"PRIu32"\n",
-                start_lba, nr_lba);
-    }
-
-    int rc = shadow_mbr_read(hctx->shadow_mbr, hctx->state,
-                              start_lba, nr_lba, buf, hctx->block_size);
-    complete_io(q, tag, (rc == 0) ? (int)(nr_lba * hctx->block_size) : -EIO);
+    const struct ublksrv_io_desc *iod = data->iod;
+    uint32_t nr = iod->nr_sectors;
+    int rc = shadow_mbr_read(g_hctx->shadow_mbr, g_hctx->state,
+                             iod->start_sector, nr, io_buf(data),
+                             g_hctx->block_size);
+    if (g_hctx->verbose)
+        fprintf(stderr, "[ublk] READ  lba=%" PRIu64 " n=%" PRIu32 "\n",
+                (uint64_t)iod->start_sector, nr);
+    complete(q, data->tag, rc == 0 ? (int)(nr * g_hctx->block_size) : -EIO);
 }
 
 static void handle_write(const struct ublksrv_queue *q,
-                          int                         tag,
-                          const struct ublk_io_desc  *iod,
-                          ublk_handler_ctx_t         *hctx)
+                         const struct ublk_io_data *data)
 {
-    uint64_t    start_lba = iod->start_sector;
-    uint32_t    nr_lba    = iod->nr_sectors;
-    const void *buf       = get_io_buf(q, (unsigned)tag);
-
-    if (hctx->verbose) {
-        fprintf(stderr, "[ublk] WRITE lba=%"PRIu64" n=%"PRIu32"\n",
-                start_lba, nr_lba);
-    }
-
-    int rc = shadow_mbr_write(hctx->shadow_mbr, start_lba, nr_lba, buf,
-                               hctx->block_size);
-    complete_io(q, tag, (rc == 0) ? (int)(nr_lba * hctx->block_size) : -EIO);
+    const struct ublksrv_io_desc *iod = data->iod;
+    uint32_t nr = iod->nr_sectors;
+    int rc = shadow_mbr_write(g_hctx->shadow_mbr, iod->start_sector, nr,
+                              io_buf(data), g_hctx->block_size);
+    if (g_hctx->verbose)
+        fprintf(stderr, "[ublk] WRITE lba=%" PRIu64 " n=%" PRIu32 "\n",
+                (uint64_t)iod->start_sector, nr);
+    complete(q, data->tag, rc == 0 ? (int)(nr * g_hctx->block_size) : -EIO);
 }
 
 static void handle_flush(const struct ublksrv_queue *q,
-                          int                         tag,
-                          ublk_handler_ctx_t         *hctx)
+                         const struct ublk_io_data *data)
 {
-    if (hctx->verbose) {
-        fprintf(stderr, "[ublk] FLUSH\n");
-    }
-
-    int rc = bs_flush(hctx->shadow_mbr->real);
-    complete_io(q, tag, (rc == 0) ? 0 : -EIO);
+    int rc = bs_flush(g_hctx->shadow_mbr->real);
+    complete(q, data->tag, rc == 0 ? 0 : -EIO);
 }
-
-/* ------------------------------------------------------------------ */
-/* ublksrv I/O callback                                                 */
-/* ------------------------------------------------------------------ */
 
 /*
- * io_handler_fn — called by libublksrv for every completed SQE.
- *
- * This is the hot path: no dynamic allocation, no locks (the queue thread
- * is the sole writer for its own tags).
+ * Zero a sector range in the real store.  Used for DISCARD and
+ * WRITE_ZEROES; chunked through a small stack buffer (no heap in hot path).
  */
-static void io_handler_fn(const struct ublksrv_queue *q,
-                           const struct ublk_io_desc  *iod,
-                           int                         tag)
+static void handle_zero_range(const struct ublksrv_queue *q,
+                              const struct ublk_io_data *data)
 {
-    const struct ublksrv_queue_info *qinfo =
-        ublksrv_get_queue_info(q);
-    queue_ctx_t       *qctx = (queue_ctx_t *)qinfo->data;
-    ublk_handler_ctx_t *hctx = qctx->hctx;
+    const struct ublksrv_io_desc *iod = data->iod;
+    uint64_t off = (uint64_t)iod->start_sector * g_hctx->block_size;
+    size_t   len = (size_t)iod->nr_sectors * g_hctx->block_size;
+    uint8_t  zeros[4096];
+    int      rc = 0;
 
-    unsigned int op = ublk_op(iod);
+    memset(zeros, 0, sizeof(zeros));
+    while (len > 0) {
+        size_t n = len < sizeof(zeros) ? len : sizeof(zeros);
+        if (bs_write(g_hctx->shadow_mbr->real, off, zeros, n) != 0) {
+            rc = -EIO;
+            break;
+        }
+        off += n;
+        len -= n;
+    }
+    complete(q, data->tag, rc);
+}
 
-    switch (op) {
+static int opal_handle_io_async(const struct ublksrv_queue *q,
+                                const struct ublk_io_data *data)
+{
+    switch (ublksrv_get_op(data->iod)) {
     case UBLK_IO_OP_READ:
-        handle_read(q, tag, iod, hctx);
+        handle_read(q, data);
         break;
-
     case UBLK_IO_OP_WRITE:
-        handle_write(q, tag, iod, hctx);
+        handle_write(q, data);
         break;
-
     case UBLK_IO_OP_FLUSH:
-        handle_flush(q, tag, hctx);
+        handle_flush(q, data);
         break;
-
+    case UBLK_IO_OP_DISCARD:
+    case UBLK_IO_OP_WRITE_ZEROES:
+        handle_zero_range(q, data);
+        break;
     default:
-        /*
-         * NOTE: NVMe Security Send/Receive (opcodes 0x81/0x82) may appear
-         * here as UBLK_IO_OP_REPORT_ZONES or a vendor-specific op depending
-         * on the ublk_drv version.  Full interception requires ublksrv built
-         * with NVMe passthrough support (HAVE_UBLK_NVME_PASSTHROUGH).
-         * Without it, sedutil-cli Security Send/Receive commands are handled
-         * by the nvme-core kernel layer (not visible here), so this path is
-         * reached only for genuinely unknown ops — return an error.
-         */
-        fprintf(stderr, "[ublk] unknown op 0x%x tag=%d -- returning EOPNOTSUPP\n",
-                op, tag);
-        complete_io(q, tag, -EOPNOTSUPP);
+        if (g_hctx->verbose)
+            fprintf(stderr, "[ublk] unsupported op 0x%x tag=%d\n",
+                    ublksrv_get_op(data->iod), data->tag);
+        complete(q, data->tag, -EOPNOTSUPP);
         break;
     }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
-/* Device setup and event loop                                          */
+/* Target descriptor                                                    */
 /* ------------------------------------------------------------------ */
+
+static int opal_init_tgt(struct ublksrv_dev *dev, int type, int argc,
+                         char *argv[])
+{
+    (void)type;
+    (void)argc;
+    (void)argv;
+
+    const struct ublksrv_ctrl_dev *cdev = ublksrv_get_ctrl_dev(dev);
+    const struct ublksrv_ctrl_dev_info *info = ublksrv_ctrl_get_dev_info(cdev);
+
+    dev->tgt.dev_size       = g_hctx->num_blocks * g_hctx->block_size;
+    dev->tgt.tgt_ring_depth = info->queue_depth;
+    dev->tgt.nr_fds         = 0;
+
+    return 0;
+}
+
+static struct ublksrv_tgt_type opal_tgt_type = {
+    .name            = "ublk-opal2",
+    .init_tgt        = opal_init_tgt,
+    .handle_io_async = opal_handle_io_async,
+};
+
+/* ------------------------------------------------------------------ */
+/* Device setup / teardown                                              */
+/* ------------------------------------------------------------------ */
+
+static void *queue_thread(void *arg)
+{
+    queue_info_t *qi = arg;
+    const struct ublksrv_queue *q;
+
+    q = ublksrv_queue_init(qi->dev, (unsigned short)qi->qid, NULL);
+    if (!q) {
+        fprintf(stderr, "[ublk] queue %d init failed\n", qi->qid);
+        return NULL;
+    }
+
+    if (g_hctx->verbose)
+        fprintf(stderr, "[ublk] queue %d started\n", qi->qid);
+
+    while (!g_stop) {
+        if (ublksrv_process_io(q) < 0)
+            break;
+    }
+
+    ublksrv_queue_deinit(q);
+    return NULL;
+}
+
+/*
+ * Drop to "nobody" after the ublk device has been created and started.
+ * The state file is chowned first so the engine can keep persisting OPAL
+ * state after privileges are gone.
+ */
+static int drop_privileges(const char *state_path)
+{
+    struct passwd *pw = getpwnam("nobody");
+    if (!pw) {
+        fprintf(stderr, "[ublk] getpwnam(\"nobody\") failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+
+    if (state_path && state_path[0])
+        (void)chown(state_path, pw->pw_uid, pw->pw_gid);
+
+    if (setgroups(0, NULL) != 0 || setgid(pw->pw_gid) != 0 ||
+        setuid(pw->pw_uid) != 0) {
+        fprintf(stderr, "[ublk] privilege drop failed: %s\n", strerror(errno));
+        return -1;
+    }
+
+    fprintf(stderr, "[ublk] dropped privileges to nobody (uid=%d gid=%d)\n",
+            (int)pw->pw_uid, (int)pw->pw_gid);
+    return 0;
+}
+
+static void stop_handler(int signo)
+{
+    (void)signo;
+    g_stop = 1;
+    if (g_ctrl_dev)
+        ublksrv_ctrl_stop_dev(g_ctrl_dev);
+}
 
 int ublk_handler_run(ublk_handler_ctx_t *ctx,
                      int                 queues,
                      int                 depth,
                      const char         *state_path)
 {
-    (void)state_path; /* forwarded to nvme_passthrough_init by main.c */
-
-    /* Allocate per-queue context structs (one per queue). */
-    queue_ctx_t *qctx_array = calloc((size_t)queues, sizeof(queue_ctx_t));
-    if (qctx_array == NULL) {
-        fprintf(stderr, "ublk_handler_run: out of memory\n");
+    if (ctx == NULL || queues < 1 || depth < 1)
         return -1;
-    }
 
-    for (int i = 0; i < queues; i++) {
-        qctx_array[i].hctx = ctx;
-    }
+    g_hctx = ctx;
+    g_stop = 0;
 
-    /* ----------------------------------------------------------------
-     * Build the ublksrv device descriptor.
-     *
-     * struct ublksrv_dev_data is part of the libublksrv public API.
-     * Fields set here:
-     *   dev_id         : -1 → let the kernel assign the first free id.
-     *   nr_hw_queues   : number of queues.
-     *   queue_depth    : max in-flight I/Os per queue.
-     *   dev_blocks     : device capacity in 512-byte sectors (ublk always
-     *                    uses 512-byte sector granularity internally even if
-     *                    logical_block_size is larger).
-     *   io_buf_size    : per-I/O DMA buffer size; set to one request maximum
-     *                    (128 sectors × 512 bytes = 64 KiB is a common choice).
-     *   flags          : 0 for default behaviour.
-     *   ublksrv_flags  : UBLKSRV_F_NEED_GET_DATA so we can read write data.
-     * ---------------------------------------------------------------- */
+    /* ublksrv keeps its pid file here; create it if missing. */
+    (void)mkdir("/run/ublksrvd", 0755);
 
-    /*
-     * io_buf_size: allow up to 256 KiB per I/O (512 * 512-byte sectors).
-     * This matches a typical maximum request size from the block layer.
-     */
-    const uint32_t io_buf_size = 512U * 512U; /* 256 KiB */
+    const uint32_t max_io_buf = 256U * 1024U; /* 256 KiB per request */
 
-    struct ublksrv_dev_data dev_data = {
-        .dev_id         = -1,
-        .nr_hw_queues   = (uint16_t)queues,
-        .queue_depth    = (uint16_t)depth,
-        .dev_blocks     = ctx->num_blocks,
-        .io_buf_size    = io_buf_size,
-        .flags          = 0,
-        .ublksrv_flags  = UBLKSRV_F_NEED_GET_DATA,
-        .fn             = io_handler_fn,
+    struct ublksrv_dev_data data = {
+        .dev_id           = -1,
+        .max_io_buf_bytes = max_io_buf,
+        .nr_hw_queues     = (unsigned short)queues,
+        .queue_depth      = (unsigned short)depth,
+        .tgt_type         = "ublk-opal2",
+        .tgt_ops          = &opal_tgt_type,
+        .run_dir          = ublksrv_get_pid_dir(),
+        .flags            = UBLK_F_NEED_GET_DATA,
     };
 
-    struct ublksrv_dev *dev = ublksrv_dev_init(&dev_data);
-    if (dev == NULL) {
-        fprintf(stderr, "ublk_handler_run: ublksrv_dev_init failed\n");
-        free(qctx_array);
+    struct ublksrv_ctrl_dev *ctrl = ublksrv_ctrl_init(&data);
+    if (!ctrl) {
+        fprintf(stderr, "[ublk] ublksrv_ctrl_init failed\n");
+        return -1;
+    }
+    g_ctrl_dev = ctrl;
+
+    if (ublksrv_ctrl_add_dev(ctrl) < 0) {
+        fprintf(stderr, "[ublk] ublksrv_ctrl_add_dev failed\n");
+        ublksrv_ctrl_deinit(ctrl);
+        g_ctrl_dev = NULL;
         return -1;
     }
 
-    /* Attach per-queue context data. */
-    for (int i = 0; i < queues; i++) {
-        struct ublksrv_queue *q = ublksrv_get_queue(dev, i);
-        if (q == NULL) {
-            fprintf(stderr, "ublk_handler_run: ublksrv_get_queue(%d) failed\n", i);
-            ublksrv_dev_deinit(dev);
-            free(qctx_array);
-            return -1;
-        }
-        ublksrv_queue_set_data(q, &qctx_array[i]);
+    const struct ublksrv_dev *dev = ublksrv_dev_init(ctrl);
+    if (!dev) {
+        fprintf(stderr, "[ublk] ublksrv_dev_init failed\n");
+        ublksrv_ctrl_del_dev(ctrl);
+        ublksrv_ctrl_deinit(ctrl);
+        g_ctrl_dev = NULL;
+        return -1;
     }
 
-    fprintf(stderr, "[ublk] device /dev/ublkb%d started  "
-            "(queues=%d depth=%d blocks=%"PRIu64" bs=%"PRIu32")\n",
-            ublksrv_get_dev_id(dev),
-            queues, depth, ctx->num_blocks, ctx->block_size);
+    /* Publish block geometry to the kernel. */
+    {
+        struct ublk_params p = {
+            .types = UBLK_PARAM_TYPE_BASIC,
+            .basic = {
+                .logical_bs_shift  = 9,   /* 512 */
+                .physical_bs_shift = 12,  /* 4 KiB */
+                .io_opt_shift      = 12,
+                .io_min_shift      = 9,
+                .max_sectors       = max_io_buf >> 9,
+                .dev_sectors       = dev->tgt.dev_size >> 9,
+            },
+        };
+        if (ublksrv_ctrl_set_params(ctrl, &p) != 0)
+            fprintf(stderr, "[ublk] set_params failed (continuing)\n");
+    }
 
-    /* Blocks until SIGTERM / SIGINT causes the event loop to exit. */
-    int rc = ublksrv_dev_start_io(dev);
+    signal(SIGTERM, stop_handler);
+    signal(SIGINT,  stop_handler);
 
-    fprintf(stderr, "[ublk] device stopped (rc=%d)\n", rc);
+    queue_info_t *qi = calloc((size_t)queues, sizeof(*qi));
+    if (!qi) {
+        ublksrv_dev_deinit(dev);
+        ublksrv_ctrl_del_dev(ctrl);
+        ublksrv_ctrl_deinit(ctrl);
+        g_ctrl_dev = NULL;
+        return -1;
+    }
 
+    for (int i = 0; i < queues; i++) {
+        qi[i].dev = dev;
+        qi[i].qid = i;
+        if (pthread_create(&qi[i].thread, NULL, queue_thread, &qi[i]) != 0) {
+            fprintf(stderr, "[ublk] pthread_create(%d) failed\n", i);
+            g_stop = 1;
+            for (int j = 0; j < i; j++)
+                pthread_join(qi[j].thread, NULL);
+            free(qi);
+            ublksrv_dev_deinit(dev);
+            ublksrv_ctrl_del_dev(ctrl);
+            ublksrv_ctrl_deinit(ctrl);
+            g_ctrl_dev = NULL;
+            return -1;
+        }
+    }
+
+    if (ublksrv_ctrl_start_dev(ctrl, getpid()) < 0) {
+        fprintf(stderr, "[ublk] ublksrv_ctrl_start_dev failed\n");
+        g_stop = 1;
+        for (int i = 0; i < queues; i++)
+            pthread_join(qi[i].thread, NULL);
+        free(qi);
+        ublksrv_dev_deinit(dev);
+        ublksrv_ctrl_del_dev(ctrl);
+        ublksrv_ctrl_deinit(ctrl);
+        g_ctrl_dev = NULL;
+        return -1;
+    }
+
+    fprintf(stderr,
+            "[ublk] device /dev/ublkb%d started "
+            "(queues=%d depth=%d blocks=%" PRIu64 " bs=%" PRIu32 ")\n",
+            ublksrv_ctrl_get_dev_info(ctrl)->dev_id, queues, depth,
+            ctx->num_blocks, ctx->block_size);
+
+    /* Optionally expose the namespace under the emulated controller name, so
+     * tools that use /dev/<cuse>n1 (e.g. PBA dd/mount) hit the ublk store. */
+    if (ctx->namespace_link && ctx->namespace_link[0]) {
+        char target[64];
+        snprintf(target, sizeof(target), "/dev/ublkb%d",
+                 ublksrv_ctrl_get_dev_info(ctrl)->dev_id);
+        (void)unlink(ctx->namespace_link);
+        if (symlink(target, ctx->namespace_link) != 0)
+            fprintf(stderr, "[ublk] warning: cannot link %s -> %s: %s\n",
+                    ctx->namespace_link, target, strerror(errno));
+        else
+            fprintf(stderr, "[ublk] namespace link %s -> %s\n",
+                    ctx->namespace_link, target);
+    }
+
+    if (ctx->drop_privs && drop_privileges(state_path) != 0)
+        fprintf(stderr, "[ublk] warning: continuing without privilege drop\n");
+
+    /* Block until a stop signal asks the queues to wind down. */
+    for (int i = 0; i < queues; i++)
+        pthread_join(qi[i].thread, NULL);
+
+    if (ctx->namespace_link && ctx->namespace_link[0])
+        (void)unlink(ctx->namespace_link);
+
+    ublksrv_ctrl_stop_dev(ctrl);
     ublksrv_dev_deinit(dev);
-    free(qctx_array);
+    ublksrv_ctrl_del_dev(ctrl);
+    ublksrv_ctrl_deinit(ctrl);
+    g_ctrl_dev = NULL;
+    free(qi);
 
-    return (rc == 0) ? 0 : -1;
+    fprintf(stderr, "[ublk] device stopped\n");
+    return 0;
 }

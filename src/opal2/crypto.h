@@ -33,19 +33,33 @@ void opal2_crypto_init(void);
 /*
  * opal2_hash_pin — compute SHA-256(pin[0..pin_len)).
  *
- * TCG Core v2.01 §5.3.6: credentials are stored as hashes, never plaintext.
+ * TCG Core v2.01 §5.3.6: used for the PSID recovery credential, which is
+ * presented in the clear by the operator and compared against a stored hash.
  * hash_out must point to at least 32 bytes of storage.
  */
 void opal2_hash_pin(const uint8_t *pin, size_t pin_len,
                     uint8_t hash_out[OPAL2_PIN_HASH_LEN]);
 
 /*
- * opal2_verify_pin — constant-time comparison of SHA-256(pin) vs stored_hash.
+ * opal2_verify_pin — constant-time comparison of a presented credential
+ * against a stored credential.
  *
- * Returns true if the PIN matches, false otherwise.
+ * OPAL hosts (notably sedutil) hash the passphrase themselves (PBKDF2) and
+ * transmit the resulting credential in Clear/StartSession.  The TPer stores
+ * that credential verbatim and compares it directly; it must NOT hash it a
+ * second time.  Stored credentials are zero-padded to 32 bytes.
+ *
+ * Returns true if the presented credential matches, false otherwise.
  */
 bool opal2_verify_pin(const uint8_t *pin, size_t pin_len,
                       const uint8_t stored_hash[OPAL2_PIN_HASH_LEN]);
+
+/*
+ * opal2_store_credential — write a presented credential into a 32-byte slot,
+ * zero-padding any unused bytes.  Longer inputs are rejected (returns false).
+ */
+bool opal2_store_credential(uint8_t out[OPAL2_PIN_HASH_LEN],
+                            const uint8_t *cred, size_t len);
 
 /* ------------------------------------------------------------------ */
 /* Random number generation                                             */

@@ -94,8 +94,8 @@ Controls whether the shadow MBR feature is active at all.
 
 Set by the host via:
 ```
-sedutil-cli --setMBREnable on  <password> /dev/ublkb0
-sedutil-cli --setMBREnable off <password> /dev/ublkb0
+sedutil-cli --setMBREnable on  <password> /dev/nvme0
+sedutil-cli --setMBREnable off <password> /dev/nvme0
 ```
 
 Which translates to an IF-SEND `Set [MBREnable = 1]` on the MBRControl table
@@ -118,7 +118,7 @@ Set [MBRDone = 1]
 ```
 
 It must survive power cycles — it is part of the CBOR state and is flushed
-synchronously (`opal2_commit_state()` → `opal2_state_save()`) before the
+synchronously (`opal2_state_save()`) before the
 IF-SEND is acknowledged.
 
 ### State matrix
@@ -145,7 +145,7 @@ The sequence in `src/opal2/locking_sp.c` is:
 handle_set_locking_range()
     └─ if Set [ReadLockEnabled=true] or Set [WriteLockEnabled=true]
            state.mbr_done = false
-           opal2_commit_state()   ← flush to disk before returning response
+           opal2_state_save()     ← flush to disk before returning response
            shadow_mbr_on_lock()   ← notify shadow_mbr context
 ```
 
@@ -160,35 +160,35 @@ The complete shadow MBR workflow as performed by `sedutil-cli`:
 
 ```bash
 # 1. Factory setup: set SID password, activate Locking SP
-sudo sedutil-cli --initialsetup <password> /dev/ublkb0
+sudo sedutil-cli --initialsetup <password> /dev/nvme0
 
 # 2. Enable shadow MBR (MBREnable → true, MBRDone stays false)
-sudo sedutil-cli --setMBREnable on <password> /dev/ublkb0
+sudo sedutil-cli --setMBREnable on <password> /dev/nvme0
 
 # 3. Load PBA image into the shadow region (writes via IF-SEND DataStore)
 #    pba.img must fit in the shadow region (default: 128 MiB)
-sudo sedutil-cli --loadpbaimage <password> pba.img /dev/ublkb0
+sudo sedutil-cli --loadpbaimage <password> pba.img /dev/nvme0
 
 # 4. Verify: LBA 0 should now return the first byte of pba.img
-sudo dd if=/dev/ublkb0 bs=512 count=1 | xxd | head
+sudo dd if=/dev/nvme0n1 bs=512 count=1 | xxd | head
 
 # 5. Simulate post-authentication MBRDone flip (normally done by PBA)
-sudo sedutil-cli --setmbrdone on <password> /dev/ublkb0
+sudo sedutil-cli --setmbrdone on <password> /dev/nvme0
 
 # 6. LBA 0 now returns the real disk content
-sudo dd if=/dev/ublkb0 bs=512 count=1 | xxd | head
+sudo dd if=/dev/nvme0n1 bs=512 count=1 | xxd | head
 
 # 7. Lock the drive (MBRDone auto-resets to false)
-sudo sedutil-cli --setlockingrange 0 lk /dev/ublkb0
+sudo sedutil-cli --setlockingrange 0 lk /dev/nvme0
 
 # 8. Verify MBRDone is false again
-sudo sedutil-cli --query /dev/ublkb0 | grep -i MBRDone
+sudo sedutil-cli --query /dev/nvme0 | grep -i MBRDone
 
 # 9. Unlock (authentication required)
-sudo sedutil-cli --setlockingrange 0 RW <password> /dev/ublkb0
+sudo sedutil-cli --setlockingrange 0 RW <password> /dev/nvme0
 
 # 10. Revert to factory state (does not erase data MEK)
-sudo sedutil-cli --revertnoerase <password> /dev/ublkb0
+sudo sedutil-cli --revertnoerase <password> /dev/nvme0
 ```
 
 The full automated version of this workflow is in
@@ -317,7 +317,7 @@ install a new PBA image, run `--loadpbaimage` after re-enabling.
 
 ### PSID Revert
 
-`sedutil-cli --psidrevert <PSID> /dev/ublkb0` calls the Admin SP `Revert`
+`sedutil-cli --psidrevert <PSID> /dev/nvme0` calls the Admin SP `Revert`
 method with the PSID credential.  This resets **all** OPAL state (including
 `mbr_enable`, `mbr_done`, all PINs, and the MEK) to factory defaults.  The
 real data is cryptographically erased (new MEK generated).  The `.mbr` file is

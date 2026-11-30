@@ -60,17 +60,29 @@ static inline void put_be64(uint8_t **p, uint64_t v)
  * write_feat_hdr — emit a 4-byte Feature Descriptor header.
  *
  * feature_code : DISC0_FEAT_* constant
- * version      : descriptor version (4 bits, packed into upper nibble)
+ * version      : descriptor version (4 bits, upper nibble of byte 2)
+ * minor        : descriptor minor version (4 bits, lower nibble of byte 2)
  * body_len     : byte count of the body that follows this header
+ *
+ * TCG Storage Interface Interactions Specification v1.08 §3.3.4.2
  */
+static inline void write_feat_hdr_vh(uint8_t **p,
+                                     uint16_t  feature_code,
+                                     uint8_t   version,
+                                     uint8_t   minor,
+                                     uint8_t   body_len)
+{
+    put_be16(p, feature_code);
+    *(*p)++ = (uint8_t)(((version << 4) & 0xF0) | (minor & 0x0F));
+    *(*p)++ = body_len;
+}
+
 static inline void write_feat_hdr(uint8_t **p,
                                    uint16_t  feature_code,
                                    uint8_t   version,
                                    uint8_t   body_len)
 {
-    put_be16(p, feature_code);
-    *(*p)++ = (uint8_t)((version << 4) & 0xF0);  /* version | reserved */
-    *(*p)++ = body_len;
+    write_feat_hdr_vh(p, feature_code, version, 0, body_len);
 }
 
 /* ------------------------------------------------------------------ */
@@ -86,14 +98,18 @@ static inline void write_feat_hdr(uint8_t **p,
  *   Sync = 1  (synchronous protocol supported)
  *   Streaming = 1  (streaming protocol supported)
  *   All other flags = 0
+ *
+ * Bit positions (OPAL SSC v2.30 Table 3):
+ *   byte 4, bit 0 = Sync Supported
+ *   byte 4, bit 5 = Streaming Supported
  */
 static void write_tper_feature(uint8_t **p)
 {
     /* body length = 12 bytes */
     write_feat_hdr(p, DISC0_FEAT_TPER, 1, 12);
 
-    /* flags byte: bit1=Sync, bit5=Streaming */
-    *(*p)++ = (1 << 2) | (1 << 1); /* Streaming=bit2, Sync=bit1 (1-indexed in spec) */
+    /* flags byte: bit0=Sync, bit5=Streaming (OPAL SSC v2.30 Table 3) */
+    *(*p)++ = (uint8_t)((1 << 0) | (1 << 5));
     /* reserved bytes */
     memset(*p, 0, 11);
     *p += 11;
@@ -104,43 +120,43 @@ static void write_tper_feature(uint8_t **p)
  *
  * TCG Storage Interface Interactions Specification v1.08  §3.3.4.3.2
  *
- * Bit layout of the flags byte (bit 0 = LSB):
- *   bit 0: reserved
- *   bit 1: LockingSupported
- *   bit 2: LockingEnabled
- *   bit 3: Locked  (any range currently locked)
- *   bit 4: MediaEncryption
- *   bit 5: MBREnabled
- *   bit 6: MBRDone
- *   bit 7: reserved
+ * Bit layout of the flags byte (OPAL SSC v2.30 Table 4, bit 0 = LSB):
+ *   bit 0: LockingSupported
+ *   bit 1: LockingEnabled
+ *   bit 2: Locked  (any range currently locked)
+ *   bit 3: MediaEncryption
+ *   bit 4: MBREnabled
+ *   bit 5: MBRDone
+ *   bit 6: MBR Shadowing Not Supported (must be 0)
+ *   bit 7: HW Reset for LOR/DOR Supported (VU)
  */
 static void write_locking_feature(uint8_t **p, const opal2_state_t *state)
 {
     /* body length = 12 bytes */
-    write_feat_hdr(p, DISC0_FEAT_LOCKING, 1, 12);
+    write_feat_hdr(p, DISC0_FEAT_LOCKING, 3, 12);
 
     uint8_t flags = 0;
 
-    /* LockingSupported always true for this emulator */
-    flags |= (1 << 1);
+    /* LockingSupported and MediaEncryption are capabilities: always true. */
+    flags |= (1 << 0);
+    flags |= (1 << 3);
 
-    bool locking_enabled = (state->lifecycle == LIFECYCLE_LOCKING_SP_ACTIVE);
+    /* LockingEnabled: set unless the Locking SP is Manufactured-Inactive */
+    bool locking_enabled =
+        (state->lifecycle != LIFECYCLE_MANUFACTURED_INACTIVE);
     if (locking_enabled) {
-        flags |= (1 << 2); /* LockingEnabled */
+        flags |= (1 << 1); /* LockingEnabled */
 
         /* Locked: check if the Global Range (index 0) is read- or write-locked */
         const opal2_locking_range_t *gr = &state->ranges[0];
         if (gr->read_locked || gr->write_locked)
-            flags |= (1 << 3); /* Locked */
-
-        /* MediaEncryption: we support it (MEK is maintained) */
-        flags |= (1 << 4);
+            flags |= (1 << 2); /* Locked */
     }
 
     if (state->mbr_enable)
-        flags |= (1 << 5); /* MBREnabled */
+        flags |= (1 << 4); /* MBREnabled */
     if (state->mbr_done)
-        flags |= (1 << 6); /* MBRDone */
+        flags |= (1 << 5); /* MBRDone */
 
     *(*p)++ = flags;
     memset(*p, 0, 11);
@@ -154,8 +170,9 @@ static void write_locking_feature(uint8_t **p, const opal2_state_t *state)
  */
 static void write_geometry_feature(uint8_t **p, const opal2_state_t *state)
 {
-    /* body length = 24 bytes (ALIGN byte + 7 reserved + LBS(4) + AG(8) + LALBA(8)) */
-    write_feat_hdr(p, DISC0_FEAT_GEOMETRY, 1, 24);
+    /* body length = 28 bytes (OPAL SSC v2.30 Table 5, Length = 0x1C):
+     *   ALIGN byte + 7 reserved + LBS(4) + AG(8) + LALBA(8) */
+    write_feat_hdr(p, DISC0_FEAT_GEOMETRY, 1, 28);
 
     *(*p)++ = 0x00; /* ALIGN = 0 (no special alignment required) */
     memset(*p, 0, 7);
@@ -167,33 +184,34 @@ static void write_geometry_feature(uint8_t **p, const opal2_state_t *state)
 }
 
 /*
- * write_opal_ssc2_feature — emit OPAL SSC 2.0 Feature Descriptor (0x0203).
+ * write_opal_ssc2_feature — emit OPAL SSC V2 Feature Descriptor (0x0203).
  *
- * TCG Storage Security Subsystem Class: OPAL v2.01  §3.1.2.3
- *
- * body = 20 bytes:
- *   u16 BaseComID        = 0x7FE9
- *   u16 NumberOfComIDs   = 1
- *   u8  RangeCrossing    = 0
- *   u16 LockingObjects   = 1
- *   u16 LockingRanges    = 8
- *   u32 InitialCPIN      = 0
- *   u32 CPINSupported    = 0
- *   u8  reserved         = 0
+ * OPAL SSC v2.30 §3.1.1.5, Table 6:
+ *   descriptor version = 0x2, SSC minor version = 0x3
+ *   body = 16 bytes:
+ *     u16 BaseComID
+ *     u16 NumberOfComIDs
+ *     u8  RangeCrossingBehavior (bit 0) + reserved
+ *     u16 NumberOfLockingSPAdminAuthorities  (>= 4)
+ *     u16 NumberOfLockingSPUserAuthorities   (>= 8)
+ *     u8  InitialCPINSIDPINIndicator
+ *     u8  BehaviorOfCPINSIDPINUponTPerRevert
+ *     u8  reserved[5]
  */
 static void write_opal_ssc2_feature(uint8_t **p)
 {
-    /* body length = 20 bytes */
-    write_feat_hdr(p, DISC0_FEAT_OPAL_SSC2, 1, 20);
+    /* body length = 16 bytes */
+    write_feat_hdr_vh(p, DISC0_FEAT_OPAL_SSC2, 2, 3, 16);
 
-    put_be16(p, OPAL2_COMID);   /* BaseComID = 0x7FE9 */
-    put_be16(p, 1);              /* NumberOfComIDs = 1 */
+    put_be16(p, OPAL2_COMID);    /* Base ComID = 0x7FE9 */
+    put_be16(p, 1);              /* Number of ComIDs = 1 */
     *(*p)++ = 0x00;              /* RangeCrossingBehavior = 0 */
-    put_be16(p, 1);              /* LockingObjectsPerRange = 1 */
-    put_be16(p, 8);              /* NumberOfLockingRanges = 8 */
-    put_be32(p, 0);              /* InitialCPINSIDPINIndicator = 0 */
-    put_be32(p, 0);              /* CPINSIDPINSupportedIndicator = 0 */
-    *(*p)++ = 0x00;              /* reserved */
+    put_be16(p, 4);              /* Number of Locking SP Admin Authorities */
+    put_be16(p, 8);              /* Number of Locking SP User Authorities */
+    *(*p)++ = 0x00;              /* Initial C_PIN_SID PIN Indicator (== MSID) */
+    *(*p)++ = 0x00;              /* C_PIN_SID upon Revert becomes MSID */
+    memset(*p, 0, 5);            /* reserved */
+    *p += 5;
 }
 
 /*

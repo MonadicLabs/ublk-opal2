@@ -12,6 +12,8 @@
  * See CLAUDE.md §Running for the full option reference.
  */
 
+#define _GNU_SOURCE
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +32,7 @@
 #include "opal2/state.h"
 #include "opal2/crypto.h"
 #include "opal2/engine.h"
+#include "opal2/locking_sp.h"
 #include "backing/backing.h"
 #include "backing/file.h"
 #include "backing/ram.h"
@@ -37,6 +40,7 @@
 #include "shadow_mbr.h"
 #include "ublk_handler.h"
 #include "nvme_passthrough.h"
+#include "nvme_cuse.h"
 
 /* ------------------------------------------------------------------ */
 /* Constants                                                            */
@@ -79,6 +83,10 @@ typedef struct {
 
     /* State */
     char           *state_file;     /* --state-file override */
+
+    /* NVMe controller frontend */
+    bool            nvme_cuse;      /* --nvme-cuse (default on) */
+    const char     *cuse_name;      /* /dev/<name>, e.g. nvme0  */
 
     /* Privilege */
     bool            drop_privs;     /* --drop-privs (default on) */
@@ -153,42 +161,6 @@ static char *make_derived_path(const char *base_path, const char *suffix)
 }
 
 /* ------------------------------------------------------------------ */
-/* Privilege drop                                                       */
-/* ------------------------------------------------------------------ */
-
-static int drop_privileges(void)
-{
-    struct passwd *pw = getpwnam("nobody");
-    if (pw == NULL) {
-        fprintf(stderr, "drop_privileges: getpwnam(\"nobody\") failed: %s\n",
-                strerror(errno));
-        return -1;
-    }
-
-    if (setgroups(0, NULL) != 0) {
-        fprintf(stderr, "drop_privileges: setgroups failed: %s\n",
-                strerror(errno));
-        return -1;
-    }
-
-    if (setgid(pw->pw_gid) != 0) {
-        fprintf(stderr, "drop_privileges: setgid(%d) failed: %s\n",
-                (int)pw->pw_gid, strerror(errno));
-        return -1;
-    }
-
-    if (setuid(pw->pw_uid) != 0) {
-        fprintf(stderr, "drop_privileges: setuid(%d) failed: %s\n",
-                (int)pw->pw_uid, strerror(errno));
-        return -1;
-    }
-
-    fprintf(stderr, "[main] dropped privileges to nobody (uid=%d gid=%d)\n",
-            (int)pw->pw_uid, (int)pw->pw_gid);
-    return 0;
-}
-
-/* ------------------------------------------------------------------ */
 /* Signal handling                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -204,6 +176,22 @@ static void sig_handler(int signo)
      * io_uring_enter) and shut down cleanly.  For belt-and-suspenders we
      * also raise SIGTERM to ourselves to unblock any blocking syscall.
      */
+}
+
+/* ------------------------------------------------------------------ */
+/* Shadow MBR write callback (TCG MBR DataStore / --loadpbaimage)      */
+/* ------------------------------------------------------------------ */
+
+static int mbr_shadow_write_cb(uint64_t offset, const uint8_t *data,
+                               size_t len, void *ctx)
+{
+    shadow_mbr_t *s = ctx;
+    if (shadow_mbr_write_shadow(s, offset, data, len) != 0)
+        return -1;
+    /* Make the PBA image durable before acknowledging the IF-SEND. */
+    if (s->shadow)
+        (void)bs_flush(s->shadow);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -237,6 +225,10 @@ static void print_usage(const char *prog)
 "State:\n"
 "  --state-file <path>     Override OPAL2 state file path\n"
 "\n"
+"NVMe frontend (CUSE):\n"
+"  --nvme-cuse <name>      Emulated controller node /dev/<name> (default: nvme0)\n"
+"  --no-nvme-cuse          Disable the emulated NVMe controller\n"
+"\n"
 "Privilege:\n"
 "  --drop-privs            Drop to nobody after device setup (default: on)\n"
 "  --no-drop-privs         Keep privileges (testing only)\n"
@@ -265,6 +257,8 @@ enum {
     OPT_MBR_SIZE,
     OPT_SHADOW_FILE,
     OPT_STATE_FILE,
+    OPT_NVME_CUSE,
+    OPT_NO_NVME_CUSE,
     OPT_DROP_PRIVS,
     OPT_NO_DROP_PRIVS,
     OPT_VERBOSE,
@@ -284,6 +278,8 @@ static const struct option long_opts[] = {
     { "mbr-size",        required_argument, NULL, OPT_MBR_SIZE         },
     { "shadow-file",     required_argument, NULL, OPT_SHADOW_FILE      },
     { "state-file",      required_argument, NULL, OPT_STATE_FILE       },
+    { "nvme-cuse",       required_argument, NULL, OPT_NVME_CUSE        },
+    { "no-nvme-cuse",    no_argument,       NULL, OPT_NO_NVME_CUSE     },
     { "drop-privs",      no_argument,       NULL, OPT_DROP_PRIVS       },
     { "no-drop-privs",   no_argument,       NULL, OPT_NO_DROP_PRIVS    },
     { "verbose",         no_argument,       NULL, OPT_VERBOSE          },
@@ -304,6 +300,8 @@ static int parse_args(int argc, char *argv[], config_t *cfg)
     cfg->depth          = DEFAULT_DEPTH;
     cfg->mbr_size_bytes = DEFAULT_MBR_SIZE_MB * 1024U * 1024U;
     cfg->drop_privs     = true;
+    cfg->nvme_cuse      = true;
+    cfg->cuse_name      = "nvme0";
     cfg->backing_type   = BACKING_FILE; /* overridden below */
 
     while ((opt = getopt_long(argc, argv, "", long_opts, NULL)) != -1) {
@@ -382,6 +380,15 @@ static int parse_args(int argc, char *argv[], config_t *cfg)
 
         case OPT_STATE_FILE:
             cfg->state_file = optarg;
+            break;
+
+        case OPT_NVME_CUSE:
+            cfg->nvme_cuse = true;
+            cfg->cuse_name = optarg;
+            break;
+
+        case OPT_NO_NVME_CUSE:
+            cfg->nvme_cuse = false;
             break;
 
         case OPT_DROP_PRIVS:
@@ -467,6 +474,8 @@ int main(int argc, char *argv[])
     struct sigaction   sa;
     ublk_handler_ctx_t hctx;
     int                run_rc;
+    bool               cuse_ok = false;
+    char               cuse_ns[64] = "";
     opal2_status_t     save_st;
 
     memset(&state,      0, sizeof(state));
@@ -607,6 +616,10 @@ int main(int argc, char *argv[])
     shadow_mbr_init(&shadow_mbr, shadow_bs, real_bs,
                     cfg.mbr_size_bytes, DEFAULT_BLOCK_SIZE);
 
+    /* Route TCG MBR DataStore writes (sedutil --loadpbaimage) into the
+     * shadow backing store. */
+    locking_sp_set_shadow_write(mbr_shadow_write_cb, &shadow_mbr);
+
     /* 7. Initialise NVMe passthrough / OPAL2 engine. */
     engine = nvme_passthrough_init(&state, state_path,
                                    cfg.verbose, cfg.debug_tokens);
@@ -615,13 +628,22 @@ int main(int argc, char *argv[])
         goto cleanup_shadow_bs;
     }
 
-    /* 8. Drop privileges (default: on). */
-    if (cfg.drop_privs) {
-        if (drop_privileges() != 0) {
-            fprintf(stderr, "warning: privilege drop failed -- continuing "
-                    "as current user\n");
+    /* 7b. Start the emulated NVMe controller node (CUSE) so sedutil-cli can
+     *     issue Identify / Security Send / Security Receive. */
+    if (cfg.nvme_cuse) {
+        if (nvme_cuse_start(cfg.cuse_name, cfg.verbose) == 0) {
+            cuse_ok = true;
+            snprintf(cuse_ns, sizeof(cuse_ns), "/dev/%sn1", cfg.cuse_name);
+        } else {
+            fprintf(stderr,
+                    "warning: NVMe CUSE frontend unavailable; OPAL commands "
+                    "cannot reach the engine via /dev/%s\n", cfg.cuse_name);
         }
     }
+
+    /* 8. Privileges are dropped inside ublk_handler_run(), after the ublk
+     *    device has been created and started (CAP_SYS_ADMIN is required for
+     *    that step). */
 
     /* 9. Set up signal handlers for graceful shutdown. */
     sa.sa_handler = sig_handler;
@@ -639,12 +661,20 @@ int main(int argc, char *argv[])
     hctx.block_size = DEFAULT_BLOCK_SIZE;
     hctx.num_blocks = cfg.size_bytes / DEFAULT_BLOCK_SIZE;
     hctx.verbose    = cfg.verbose || cfg.debug_lba_remap;
+    /* The CUSE frontend reads/writes the client's ioctl buffers via
+     * process_vm_*(), which requires matching credentials; keep privileges
+     * when it is active. */
+    hctx.drop_privs = cfg.drop_privs && !cuse_ok;
+    hctx.namespace_link = cuse_ok ? cuse_ns : NULL;
+    if (cuse_ok && cfg.drop_privs)
+        fprintf(stderr, "[main] NVMe frontend active: privilege drop disabled "
+                "(needed for ioctl buffer access)\n");
 
     fprintf(stderr,
             "[main] starting ublk-opal2  "
             "size=%" PRIu64 " MiB  queues=%d  depth=%d  "
             "mbr_size=%" PRIu32 " MiB  state=%s\n",
-            cfg.size_bytes / (1024ULL * 1024ULL),
+            (uint64_t)(cfg.size_bytes / (1024ULL * 1024ULL)),
             cfg.queues, cfg.depth,
             cfg.mbr_size_bytes / (1024U * 1024U),
             state_path);
@@ -666,7 +696,8 @@ int main(int argc, char *argv[])
 
     exit_code = (run_rc == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 
-    /* Destroy engine (closes sessions, frees memory). */
+    /* Stop the emulated NVMe controller, then destroy the engine. */
+    nvme_cuse_stop();
     nvme_passthrough_destroy();
 
 cleanup_shadow_bs:

@@ -121,8 +121,11 @@ size_t nvme_security_recv(uint8_t  secp,
         return 0;
     }
 
-    if (secp == OPAL2_PROTOCOL_DISC) {
-        /* Level 0 Discovery — does not require a prior IF-SEND. */
+    if (secp == OPAL2_PROTOCOL_DISC ||
+        (secp == OPAL2_PROTOCOL_ID && spsp == 0x0001)) {
+        /* Level 0 Discovery — does not require a prior IF-SEND.
+         * sedutil requests it via Security Receive with Protocol 0x01 and
+         * SP-specific 0x0001, so accept both encodings. */
         return opal2_engine_if_recv_level0(g_engine, buf, al);
     }
 

@@ -74,7 +74,7 @@ static cbor_item_t *make_uint(uint64_t v)
 
 static cbor_item_t *make_bool(bool v)
 {
-    return v ? cbor_new_true() : cbor_new_false();
+    return cbor_build_bool(v);
 }
 
 /*
@@ -227,7 +227,9 @@ void opal2_state_init(opal2_state_t *state,
      * ---------------------------------------------------------------- */
     state->msid_raw_len = OPAL2_PIN_MAX_LEN;
     opal2_random_bytes(state->msid_raw, OPAL2_PIN_MAX_LEN);
-    opal2_hash_pin(state->msid_raw, state->msid_raw_len, state->msid_hash);
+    /* The C_PIN_MSID credential is the raw MSID itself.  Hosts read it via
+     * Get(C_PIN_MSID) and then present it verbatim to take ownership. */
+    memcpy(state->msid_hash, state->msid_raw, OPAL2_PIN_HASH_LEN);
     memcpy(state->sid_hash, state->msid_hash, OPAL2_PIN_HASH_LEN);
 
     /* admin1, BandMaster0, EraseMaster start with zero-length PINs disabled.
@@ -447,7 +449,7 @@ opal2_status_t opal2_state_load(opal2_state_t *state,
     /* ----------------------------------------------------------------
      * CBOR decode.
      * ---------------------------------------------------------------- */
-    cbor_load_result res;
+    struct cbor_load_result res;
     cbor_item_t *root = cbor_load(fbuf, fsize, &res);
     free(fbuf);
 

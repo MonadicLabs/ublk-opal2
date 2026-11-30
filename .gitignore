@@ -1,0 +1,19 @@
+# Build trees
+/build/
+/build-*/
+/compile_commands.json
+
+# Runtime artefacts created next to backing images / test fixtures
+*.opal2state
+*.opal2state.tmp
+*.mbr
+
+# Local reference material (e.g. TCG specification PDFs)
+/docs/TCG-*.pdf
+
+# Editor / OS noise
+*.swp
+*~
+.DS_Store
+core
+core.*

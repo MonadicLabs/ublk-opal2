@@ -42,7 +42,7 @@ ublk-opal2 daemon    ← this project (single process, userspace)
 
 - **Single process, no privilege after init.** CAP_SYS_ADMIN is needed only for `ublk` device setup; the main loop drops privileges afterward.
 - **ublksrv library.** We use `libublksrv` (from the [ublksrv](https://github.com/ming1/ubdsrv) reference implementation) rather than raw `io_uring` + `ublk_cmd` ioctls.
-- **NVMe Admin passthrough path.** `sedutil-cli` on Linux issues TCG payloads via `NVME_IOCTL_IO_CMD` (NVMe Security Send/Receive commands, opcodes `0x81` / `0x82`). The ublk device must intercept these and route them to the OPAL2 engine.
+- **NVMe frontend via CUSE.** A ublk device carries block I/O only, not NVMe Admin commands, so sedutil cannot talk to `/dev/ublkbN`. We therefore expose an emulated NVMe controller node (`/dev/nvmeN`, CUSE) whose Admin ioctls (`Identify`, Security Send/Receive `0x81`/`0x82`) are translated by `nvme_emul.c` into OPAL2 engine calls. Block I/O (and the shadow MBR) remains on ublk; `/dev/nvmeNn1` is symlinked to the ublk namespace for tools that expect it.
 - **Shadow MBR is a first-class feature.** LBA remapping is done in the ublk read handler, before any crypto. See dedicated section below.
 - **No actual encryption of backing store by default** (test/dev mode). A `--encrypt` flag enables real AES-256-XTS so locking actually renders data unreadable.
 - **Persistent OPAL state** stored in a sidecar `.opal2state` file (CBOR-encoded) next to the backing image.
@@ -165,6 +165,8 @@ sudo sedutil-cli --query /dev/ublkb0
 --mbr-size <n[M]>       Shadow MBR size in MB (default: 128, max: 128 per OPAL2 spec)
 --shadow-file <path>    Override shadow MBR file path (default: <backing>.mbr)
 --state-file <path>     Override OPAL state file path (default: <backing>.opal2state)
+--nvme-cuse <name>      Emulated NVMe controller node (default: nvme0)
+--no-nvme-cuse          Disable the emulated NVMe controller
 --drop-privs            Drop to nobody after device setup (default: on)
 --verbose               Verbose OPAL2 session trace to stderr
 --debug-tokens          Dump raw TCG token streams (very verbose)
@@ -297,17 +299,15 @@ MBR size     = mbr_size_bytes / 512  (reported in LBAs)
 
 `sedutil-cli` on Linux uses:
 1. `ioctl(fd, SG_IO, ...)` with `SECURITY PROTOCOL IN/OUT` SCSI commands (for SATA/SAS)
-2. `ioctl(fd, NVME_IOCTL_IO_CMD, ...)` with NVMe Security Send (`0x81`) / Security Receive (`0x82`) for NVMe
+2. `ioctl(fd, NVME_IOCTL_ADMIN_CMD, ...)` with NVMe Security Send (`0x81`) / Security Receive (`0x82`) for NVMe
 
-Since ublk presents an NVMe namespace, path (2) is taken. The `ublk_handler` intercepts the `NVME_IOCTL_IO_CMD` ioctl at the character device level via the ublksrv passthrough mechanism and routes to `nvme_passthrough.c`.
+A ublk block device does **not** carry NVMe Admin commands. The supported path is (2) against the CUSE-emulated controller node `/dev/nvmeN` (see `nvme_cuse.c` / `nvme_emul.c`). Data I/O continues to use the ublk namespace (`/dev/ublkbN`, exposed as `/dev/nvmeNn1`).
 
-**Protocol IDs used by sedutil-cli:**
-- `0x01` — TCG (all OPAL traffic)
-- `0x02` — TCG2 (Level 0 Discovery)
+sedutil requests Level 0 Discovery as Security Receive with protocol `0x01` and SP-specific `0x0001`; the engine accepts that as well as protocol `0x02`.
 
 Verify with:
 ```bash
-sudo sedutil-cli --query /dev/ublkb0
+sudo sedutil-cli --query /dev/nvme0
 # Expected: OPAL 2.0 feature descriptor present, Locking Feature present
 ```
 

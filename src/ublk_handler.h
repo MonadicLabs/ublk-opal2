@@ -62,6 +62,8 @@ typedef struct {
     uint32_t       block_size;  /* bytes per sector (typically 512)        */
     uint64_t       num_blocks;  /* total device capacity in blocks         */
     bool           verbose;     /* log each I/O to stderr                  */
+    bool           drop_privs;  /* drop to nobody after device setup       */
+    const char    *namespace_link; /* optional /dev/nvmeNn1 symlink target  */
 } ublk_handler_ctx_t;
 
 /* ------------------------------------------------------------------ */

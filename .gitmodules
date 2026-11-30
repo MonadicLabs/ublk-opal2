@@ -1,0 +1,6 @@
+[submodule "third_party/ublksrv"]
+	path = third_party/ublksrv
+	url = https://github.com/ublk-org/ublksrv
+[submodule "third_party/liburing"]
+	path = third_party/liburing
+	url = https://github.com/axboe/liburing.git

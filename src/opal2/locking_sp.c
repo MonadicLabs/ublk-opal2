@@ -45,15 +45,19 @@ void locking_sp_set_shadow_write(shadow_write_fn fn, void *ctx)
 
 static const uint8_t uid_thissp[8]         = UID_THISSP;
 static const uint8_t uid_locking_global[8] = UID_LOCKING_GLOBAL;
+static const uint8_t uid_locking_info[8]   = UID_LOCKING_INFO;
 static const uint8_t uid_mbrcontrol[8]     = UID_MBRCONTROL;
 static const uint8_t uid_mbr[8]            = UID_MBR;
 static const uint8_t uid_admin1_cpin[8]    = UID_ADMIN1_C_PIN;
 static const uint8_t uid_bm0_cpin[8]       = UID_BM0_C_PIN;
 static const uint8_t uid_erasem_cpin[8]    = UID_ERASEM_C_PIN;
 static const uint8_t uid_admin1[8]         = UID_ADMIN1;
+static const uint8_t uid_bm0[8]            = UID_BM0;
+static const uint8_t uid_erasem[8]         = UID_ERASEM;
 static const uint8_t uid_locking_sp[8]     = UID_LOCKING_SP;
 
 static const uint8_t uid_m_authenticate[8] = UID_M_AUTHENTICATE;
+static const uint8_t uid_m_activate[8]     = UID_M_ACTIVATE;
 static const uint8_t uid_m_get[8]          = UID_M_GET;
 static const uint8_t uid_m_set[8]          = UID_M_SET;
 static const uint8_t uid_m_erase[8]        = UID_M_ERASE;
@@ -211,10 +215,7 @@ static opal2_status_t handle_authenticate(opal2_state_t   *state,
             tcg_reader_get_byte(r);
     }
 
-    /* Map authority UID → expected hash */
-    static const uint8_t uid_bm0[8]    = UID_BM0_C_PIN;
-    static const uint8_t uid_erasem[8] = UID_ERASEM_C_PIN;
-
+    /* Map authority UID -> expected credential. */
     const uint8_t *expected_hash = NULL;
     if (memcmp(auth_uid, uid_admin1,      8) == 0
         || memcmp(auth_uid, uid_admin1_cpin, 8) == 0
@@ -282,12 +283,12 @@ static size_t handle_get_locking_range(const opal2_state_t *state,
         tcg_write_end_name(&w); \
     } while (0)
 
-    NAMED_UINT(COL_LOCKING_RANGE_START,        gr->range_start)
-    NAMED_UINT(COL_LOCKING_RANGE_LENGTH,       gr->range_length)
-    NAMED_UINT(COL_LOCKING_READ_LOCK_ENABLED,  gr->read_lock_enabled  ? 1 : 0)
-    NAMED_UINT(COL_LOCKING_WRITE_LOCK_ENABLED, gr->write_lock_enabled ? 1 : 0)
-    NAMED_UINT(COL_LOCKING_READ_LOCKED,        gr->read_locked        ? 1 : 0)
-    NAMED_UINT(COL_LOCKING_WRITE_LOCKED,       gr->write_locked       ? 1 : 0)
+    NAMED_UINT(COL_LOCKING_RANGE_START,        gr->range_start);
+    NAMED_UINT(COL_LOCKING_RANGE_LENGTH,       gr->range_length);
+    NAMED_UINT(COL_LOCKING_READ_LOCK_ENABLED,  gr->read_lock_enabled  ? 1 : 0);
+    NAMED_UINT(COL_LOCKING_WRITE_LOCK_ENABLED, gr->write_lock_enabled ? 1 : 0);
+    NAMED_UINT(COL_LOCKING_READ_LOCKED,        gr->read_locked        ? 1 : 0);
+    NAMED_UINT(COL_LOCKING_WRITE_LOCKED,       gr->write_locked       ? 1 : 0);
 
 #undef NAMED_UINT
 
@@ -329,18 +330,19 @@ static opal2_status_t handle_set_locking_range(opal2_state_t   *state,
     bool old_read_locked  = gr->read_locked;
     bool old_write_locked = gr->write_locked;
 
-    /* Skip Where list */
-    if (tcg_reader_peek(r) == TCG_TOK_START_LIST) {
-        tcg_reader_get_byte(r);
-        tcg_skip_to_end_list(r);
-    }
-
+    /* Parameter list -> Values list (hosts may wrap it in a named Where). */
     if (tcg_reader_peek(r) != TCG_TOK_START_LIST) {
         *out_len = write_error_response(out_buf, out_cap,
                                         METHOD_STATUS_INVALID_PARAMETER);
         return OPAL2_ERROR_INVALID_PARAM;
     }
     tcg_reader_get_byte(r);
+
+    if (!tcg_enter_values_list(r)) {
+        *out_len = write_error_response(out_buf, out_cap,
+                                        METHOD_STATUS_INVALID_PARAMETER);
+        return OPAL2_ERROR_INVALID_PARAM;
+    }
 
     bool locking_changed = false;
     while (tcg_reader_peek(r) != TCG_TOK_END_LIST
@@ -463,18 +465,19 @@ static opal2_status_t handle_set_mbrcontrol(opal2_state_t   *state,
         return OPAL2_ERROR_NOT_AUTHORIZED;
     }
 
-    /* Skip Where */
-    if (tcg_reader_peek(r) == TCG_TOK_START_LIST) {
-        tcg_reader_get_byte(r);
-        tcg_skip_to_end_list(r);
-    }
-
+    /* Parameter list -> Values list (hosts may wrap it in a named Where). */
     if (tcg_reader_peek(r) != TCG_TOK_START_LIST) {
         *out_len = write_error_response(out_buf, out_cap,
                                         METHOD_STATUS_INVALID_PARAMETER);
         return OPAL2_ERROR_INVALID_PARAM;
     }
     tcg_reader_get_byte(r);
+
+    if (!tcg_enter_values_list(r)) {
+        *out_len = write_error_response(out_buf, out_cap,
+                                        METHOD_STATUS_INVALID_PARAMETER);
+        return OPAL2_ERROR_INVALID_PARAM;
+    }
 
     while (tcg_reader_peek(r) != TCG_TOK_END_LIST
            && tcg_reader_peek(r) != TCG_TOK_EMPTY_ATOM) {
@@ -539,42 +542,60 @@ static opal2_status_t handle_mbr_write(opal2_state_t   *state,
     }
 
     uint64_t start_row = 0;
+    const uint8_t *data     = NULL;
+    size_t         data_len = 0;
 
-    /* Where list: scan for startRow (column 1) */
-    if (tcg_reader_peek(r) == TCG_TOK_START_LIST) {
-        tcg_reader_get_byte(r);
-
-        /* Save position and scan for startRow */
-        size_t saved_pos = r->pos;
-        parse_named_uint(r, COL_MBR_STARTROW, &start_row);
-
-        /* Restore and skip to end of Where list */
-        r->pos = saved_pos;
-        tcg_skip_to_end_list(r);
-    }
-
-    /* Values list */
     if (tcg_reader_peek(r) != TCG_TOK_START_LIST) {
         *out_len = write_error_response(out_buf, out_cap,
                                         METHOD_STATUS_INVALID_PARAMETER);
         return OPAL2_ERROR_INVALID_PARAM;
     }
-    tcg_reader_get_byte(r);
+    tcg_reader_get_byte(r); /* opening parameter list */
 
-    const uint8_t *data     = NULL;
-    size_t         data_len = 0;
+    /*
+     * Walk the named parameters.  sedutil encodes a byte-table Set as:
+     *   STARTNAME 0x00 <byte offset> ENDNAME
+     *   STARTNAME 0x01 <bytes atom>  ENDNAME
+     * while other hosts wrap the Values payload in a nested STARTLIST.
+     */
+    while (tcg_reader_peek(r) != TCG_TOK_END_LIST
+           && tcg_reader_peek(r) != TCG_TOK_EMPTY_ATOM) {
+        if (tcg_reader_peek(r) != TCG_TOK_START_NAME) {
+            tcg_token_t skip;
+            if (!tcg_read_token(r, &skip))
+                break;
+            continue;
+        }
+        tcg_reader_get_byte(r); /* START_NAME */
 
-    /* Try column 1 (MBR data column) */
-    if (!parse_named_bytes(r, 1, &data, &data_len)) {
-        /* Fallback: raw bytes token */
-        uint8_t b = tcg_reader_peek(r);
-        if (b != TCG_TOK_END_LIST && b != TCG_TOK_EMPTY_ATOM) {
-            tcg_token_t tok;
-            if (tcg_read_token(r, &tok) && tok.is_bytes) {
-                data     = tok.bytes_val;
-                data_len = tok.bytes_len;
+        tcg_token_t key, val;
+        if (!tcg_read_token(r, &key) || !tcg_read_token(r, &val))
+            break;
+
+        uint64_t key_id = key.is_uint ? key.uint_val : ~0ULL;
+
+        if (key_id == 0x00) {                 /* Where */
+            if (val.is_uint) {
+                start_row = val.uint_val;
+            } else if (val.type == TCG_TOK_START_LIST) {
+                parse_named_uint(r, COL_MBR_STARTROW, &start_row);
+                if (tcg_reader_peek(r) == TCG_TOK_END_LIST)
+                    tcg_reader_get_byte(r);
+            }
+        } else if (key_id == 0x01) {          /* Values */
+            if (val.is_bytes) {
+                data     = val.bytes_val;
+                data_len = val.bytes_len;
+            } else if (val.type == TCG_TOK_START_LIST) {
+                if (!parse_named_bytes(r, 1, &data, &data_len))
+                    parse_named_bytes(r, 0x08, &data, &data_len);
+                if (tcg_reader_peek(r) == TCG_TOK_END_LIST)
+                    tcg_reader_get_byte(r);
             }
         }
+
+        if (tcg_reader_peek(r) == TCG_TOK_END_NAME)
+            tcg_reader_get_byte(r);
     }
 
     if (data && data_len > 0) {
@@ -638,18 +659,19 @@ static opal2_status_t handle_set_pin(opal2_state_t       *state,
         return OPAL2_ERROR_NOT_AUTHORIZED;
     }
 
-    /* Skip Where */
-    if (tcg_reader_peek(r) == TCG_TOK_START_LIST) {
-        tcg_reader_get_byte(r);
-        tcg_skip_to_end_list(r);
-    }
-
+    /* Parameter list -> Values list (hosts may wrap it in a named Where). */
     if (tcg_reader_peek(r) != TCG_TOK_START_LIST) {
         *out_len = write_error_response(out_buf, out_cap,
                                         METHOD_STATUS_INVALID_PARAMETER);
         return OPAL2_ERROR_INVALID_PARAM;
     }
     tcg_reader_get_byte(r);
+
+    if (!tcg_enter_values_list(r)) {
+        *out_len = write_error_response(out_buf, out_cap,
+                                        METHOD_STATUS_INVALID_PARAMETER);
+        return OPAL2_ERROR_INVALID_PARAM;
+    }
 
     const uint8_t *new_pin     = NULL;
     size_t         new_pin_len = 0;
@@ -678,7 +700,11 @@ static opal2_status_t handle_set_pin(opal2_state_t       *state,
         return OPAL2_ERROR_INVALID_METHOD;
     }
 
-    opal2_hash_pin(new_pin, new_pin_len, target_hash);
+    if (!opal2_store_credential(target_hash, new_pin, new_pin_len)) {
+        *out_len = write_error_response(out_buf, out_cap,
+                                        METHOD_STATUS_INVALID_PARAMETER);
+        return OPAL2_ERROR_INVALID_PARAM;
+    }
 
     opal2_status_t st = opal2_state_save(state, state_path);
     if (st != OPAL2_OK) {
@@ -776,9 +802,126 @@ static opal2_status_t handle_revertsp(opal2_state_t   *state,
     memset(state->bm0_hash,    0, OPAL2_PIN_HASH_LEN);
     memset(state->erase_hash,  0, OPAL2_PIN_HASH_LEN);
 
+    /* RevertSP aborts every open session on the TPer. */
+    session_close_all();
+
     state->mbr_enable = false;
     state->mbr_done   = false;
-    state->lifecycle  = LIFECYCLE_MANUFACTURED;
+    /* RevertSP returns the Locking SP to its Original Factory State, which
+     * is Manufactured-Inactive for an Opal device. */
+    state->lifecycle  = LIFECYCLE_MANUFACTURED_INACTIVE;
+
+    opal2_status_t st = opal2_state_save(state, state_path);
+    if (st != OPAL2_OK) {
+        *out_len = write_error_response(out_buf, out_cap,
+                                        METHOD_STATUS_TPER_MALFUNCTION);
+        return st;
+    }
+
+    *out_len = write_ok_response(out_buf, out_cap);
+    return OPAL2_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Method: Get (SP LifeCycleState)                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Map our internal lifecycle enum to the OPAL SSC v2.30 life_cycle_state
+ * wire values (Table 49): 8 = Manufactured-Inactive, 9 = Manufactured.
+ */
+static uint8_t lifecycle_to_wire(opal2_lifecycle_t lc)
+{
+    return (lc == LIFECYCLE_MANUFACTURED_INACTIVE) ? 0x08 : 0x09;
+}
+
+/*
+ * handle_get_lifecycle — respond to Get on the Locking SP object, column 6
+ * (LifeCycleState).  sedutil reads token 3 (column) and token 4 (value).
+ */
+static size_t handle_get_lifecycle(const opal2_state_t *state,
+                                   uint8_t             *out_buf,
+                                   size_t               out_cap)
+{
+    tcg_writer_t w;
+    tcg_writer_init(&w, out_buf, out_cap);
+
+    tcg_write_start_list(&w);      /* results */
+    tcg_write_start_list(&w);      /* row */
+    tcg_write_start_name(&w);      /* 2 */
+    tcg_write_uint(&w, 0x06);      /* 3: column = LifeCycleState */
+    tcg_write_uint(&w, lifecycle_to_wire(state->lifecycle)); /* 4 */
+    tcg_write_end_name(&w);
+    tcg_write_end_list(&w);
+    tcg_write_end_list(&w);
+    tcg_write_eod(&w, METHOD_STATUS_SUCCESS);
+
+    return tcg_writer_size(&w);
+}
+
+/* ------------------------------------------------------------------ */
+/* Method: Get (LockingInfo MaxRanges)                                  */
+/* ------------------------------------------------------------------ */
+
+static size_t handle_get_locking_info(uint8_t *out_buf, size_t out_cap)
+{
+    tcg_writer_t w;
+    tcg_writer_init(&w, out_buf, out_cap);
+
+    tcg_write_start_list(&w);
+    tcg_write_start_list(&w);
+    tcg_write_start_name(&w);
+    tcg_write_uint(&w, 0x04);                    /* MaxRanges */
+    tcg_write_uint(&w, OPAL2_MAX_RANGES - 1);    /* named ranges (excl. global) */
+    tcg_write_end_name(&w);
+    tcg_write_end_list(&w);
+    tcg_write_end_list(&w);
+    tcg_write_eod(&w, METHOD_STATUS_SUCCESS);
+
+    return tcg_writer_size(&w);
+}
+
+/* ------------------------------------------------------------------ */
+/* Method: Activate (Locking SP)                                        */
+/* ------------------------------------------------------------------ */
+
+/*
+ * handle_activate_locking — transition the Locking SP from
+ * Manufactured-Inactive to Manufactured.  Invoked on the Locking SP UID
+ * within an authenticated Admin SP / SID session (as sedutil does).
+ */
+static opal2_status_t handle_activate_locking(opal2_state_t   *state,
+                                              opal2_session_t *session,
+                                              const char      *state_path,
+                                              uint8_t         *out_buf,
+                                              size_t           out_cap,
+                                              size_t          *out_len)
+{
+    if (!session->authenticated) {
+        *out_len = write_error_response(out_buf, out_cap,
+                                        METHOD_STATUS_NOT_AUTHORIZED);
+        return OPAL2_ERROR_NOT_AUTHORIZED;
+    }
+
+    if (state->lifecycle != LIFECYCLE_MANUFACTURED_INACTIVE) {
+        *out_len = write_error_response(out_buf, out_cap,
+                                        METHOD_STATUS_SP_FAILED);
+        return OPAL2_ERROR_STATE;
+    }
+
+    state->lifecycle = LIFECYCLE_LOCKING_SP_ACTIVE;
+
+    /* C_PIN_Admin1 / BandMaster0 are initialized from the SID credential. */
+    memcpy(state->admin1_hash, state->sid_hash, OPAL2_PIN_HASH_LEN);
+    memcpy(state->bm0_hash,    state->sid_hash, OPAL2_PIN_HASH_LEN);
+
+    if (!state->ranges[0].mek_valid) {
+        opal2_gen_mek(state->ranges[0].mek);
+        state->ranges[0].mek_valid    = true;
+        state->ranges[0].active       = true;
+        state->ranges[0].range_start  = 0;
+        state->ranges[0].range_length = 0;
+    }
 
     opal2_status_t st = opal2_state_save(state, state_path);
     if (st != OPAL2_OK) {
@@ -805,7 +948,7 @@ opal2_status_t locking_sp_dispatch(opal2_state_t       *state,
                                     size_t               out_cap,
                                     size_t              *out_len)
 {
-    /* ---- Locking SP / ThisSP (RevertSP, Authenticate) ------------- */
+    /* ---- Locking SP / ThisSP (RevertSP, Authenticate, Activate) --- */
     if (memcmp(invocation_uid, uid_thissp,     8) == 0
         || memcmp(invocation_uid, uid_locking_sp, 8) == 0) {
 
@@ -815,7 +958,25 @@ opal2_status_t locking_sp_dispatch(opal2_state_t       *state,
         if (memcmp(method_uid, uid_m_authenticate, 8) == 0)
             return handle_authenticate(state, session, r,
                                        out_buf, out_cap, out_len);
+        if (memcmp(method_uid, uid_m_activate, 8) == 0)
+            return handle_activate_locking(state, session, state_path,
+                                           out_buf, out_cap, out_len);
+        if (memcmp(method_uid, uid_m_get, 8) == 0) {
+            *out_len = handle_get_lifecycle(state, out_buf, out_cap);
+            return OPAL2_OK;
+        }
 
+        *out_len = write_error_response(out_buf, out_cap,
+                                        METHOD_STATUS_INVALID_FUNCTION);
+        return OPAL2_ERROR_INVALID_METHOD;
+    }
+
+    /* ---- LockingInfo (MaxRanges) ---------------------------------- */
+    if (memcmp(invocation_uid, uid_locking_info, 8) == 0) {
+        if (memcmp(method_uid, uid_m_get, 8) == 0) {
+            *out_len = handle_get_locking_info(out_buf, out_cap);
+            return OPAL2_OK;
+        }
         *out_len = write_error_response(out_buf, out_cap,
                                         METHOD_STATUS_INVALID_FUNCTION);
         return OPAL2_ERROR_INVALID_METHOD;

@@ -91,6 +91,20 @@ bool tcg_read_token(tcg_reader_t *r, tcg_token_t *tok);
  */
 bool tcg_skip_to_end_list(tcg_reader_t *r);
 
+/*
+ * tcg_enter_values_list — position a reader at the first entry of a Set
+ * method's Values list.
+ *
+ * On entry the reader is just past the method's opening parameter START_LIST.
+ * Locates the named VALUES parameter (key 0x01) and, if its value is a
+ * START_LIST, consumes that list's opening token so the caller can iterate
+ * the named column/value entries.  Handles the extra named Where wrapper
+ * used by some hosts.  Returns false if no Values list is present.
+ *
+ * TCG Core v2.01 §5.1.3 (Set)
+ */
+bool tcg_enter_values_list(tcg_reader_t *r);
+
 /* ================================================================== */
 /* TCG Token writer                                                     */
 /* ================================================================== */
@@ -196,6 +210,14 @@ opal2_session_t *session_open(uint32_t hsn, const uint8_t sp_uid[8]);
  * If no matching active session is found, this is a no-op.
  */
 void session_close(uint32_t tsn);
+
+/*
+ * session_close_all — terminate every active session.
+ *
+ * Revert / RevertSP abort all sessions on the TPer, so the engine calls
+ * this after a successful revert.
+ */
+void session_close_all(void);
 
 /* ================================================================== */
 /* ComPacket / Packet / SubPacket framing                               */

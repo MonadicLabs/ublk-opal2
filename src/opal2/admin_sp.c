@@ -34,6 +34,8 @@ static const uint8_t uid_c_pin_sid[8]    = UID_C_PIN_SID;
 static const uint8_t uid_c_pin_msid[8]   = UID_C_PIN_MSID;
 static const uint8_t uid_admin1[8]       = UID_ADMIN1;
 static const uint8_t uid_admin_sp[8]     = UID_ADMIN_SP;
+static const uint8_t uid_sid[8]          = UID_SID;
+static const uint8_t uid_psid[8]         = UID_PSID;
 static const uint8_t uid_sm[8]           = UID_SM;
 
 static const uint8_t uid_m_properties[8]   = UID_M_PROPERTIES;
@@ -72,43 +74,6 @@ static size_t write_ok_response(uint8_t *out_buf, size_t out_cap)
 /* ------------------------------------------------------------------ */
 /* Token parsing helpers                                                */
 /* ------------------------------------------------------------------ */
-
-/*
- * find_named_uint — scan START_LIST...END_LIST for a named integer.
- *
- * r must be positioned AFTER the opening START_LIST.  Scans the token
- * stream looking for START_NAME <target_col> <uint> END_NAME triples.
- * Returns true and sets *out if found.
- *
- * Does NOT consume the END_LIST on return.
- */
-static bool find_named_uint(tcg_reader_t *r, uint64_t target_col,
-                             uint64_t *out)
-{
-    while (true) {
-        uint8_t b = tcg_reader_peek(r);
-        if (b == TCG_TOK_END_LIST || b == TCG_TOK_EMPTY_ATOM)
-            break;
-
-        if (b == TCG_TOK_START_NAME) {
-            tcg_reader_get_byte(r);  /* consume START_NAME */
-            tcg_token_t name_tok, val_tok;
-            if (!tcg_read_token(r, &name_tok)) return false;
-            if (!tcg_read_token(r, &val_tok))  return false;
-            if (tcg_reader_peek(r) == TCG_TOK_END_NAME)
-                tcg_reader_get_byte(r);
-            if (name_tok.is_uint && name_tok.uint_val == target_col
-                && val_tok.is_uint) {
-                *out = val_tok.uint_val;
-                return true;
-            }
-        } else {
-            tcg_token_t tmp;
-            if (!tcg_read_token(r, &tmp)) break;
-        }
-    }
-    return false;
-}
 
 /*
  * find_named_bytes — scan START_LIST...END_LIST for a named byte string.
@@ -174,15 +139,15 @@ static size_t handle_properties(uint8_t *out_buf, size_t out_cap)
         tcg_write_end_name(&w); \
     } while (0)
 
-    PROP("MaxPackets",               1)
-    PROP("MaxSubpackets",            1)
-    PROP("MaxMethods",               1)
-    PROP("MaxPacketSize",            65534)
-    PROP("MaxIndTokenSize",          65534)
-    PROP("MaxAggTokenSize",          65534)
-    PROP("MaxComPacketSize",         65536)
-    PROP("MaxResponseComPacketSize", 65536)
-    PROP("MaxTransactions",          0)
+    PROP("MaxPackets",               1);
+    PROP("MaxSubpackets",            1);
+    PROP("MaxMethods",               1);
+    PROP("MaxPacketSize",            65534);
+    PROP("MaxIndTokenSize",          65534);
+    PROP("MaxAggTokenSize",          65534);
+    PROP("MaxComPacketSize",         65536);
+    PROP("MaxResponseComPacketSize", 65536);
+    PROP("MaxTransactions",          0);
 
 #undef PROP
 
@@ -227,9 +192,12 @@ static opal2_status_t handle_activate(opal2_state_t   *state,
 
     state->lifecycle = LIFECYCLE_LOCKING_SP_ACTIVE;
 
-    /* Admin1 and BandMaster0 default to MSID PIN */
-    memcpy(state->admin1_hash, state->msid_hash, OPAL2_PIN_HASH_LEN);
-    memcpy(state->bm0_hash,    state->msid_hash, OPAL2_PIN_HASH_LEN);
+    /* Per OPAL SSC v2.30 Table 41 note 1, once the Locking SP leaves
+     * Manufactured-Inactive its C_PIN_Admin1 PIN is the current SID PIN.
+     * sedutil relies on this: it activates via the Admin SP/SID session and
+     * then immediately opens Locking SP sessions with the same passphrase. */
+    memcpy(state->admin1_hash, state->sid_hash, OPAL2_PIN_HASH_LEN);
+    memcpy(state->bm0_hash,    state->sid_hash, OPAL2_PIN_HASH_LEN);
 
     /* Generate Global Range MEK if not already valid */
     if (!state->ranges[0].mek_valid) {
@@ -275,10 +243,10 @@ static opal2_status_t handle_revert(opal2_state_t   *state,
         return OPAL2_ERROR_NOT_AUTHORIZED;
     }
 
-    /* New random MSID */
+    /* New random MSID; SID returns to the MSID value (OPAL SSC §5.1.2.2.1). */
     opal2_random_bytes(state->msid_raw, OPAL2_PIN_MAX_LEN);
     state->msid_raw_len = OPAL2_PIN_MAX_LEN;
-    opal2_hash_pin(state->msid_raw, state->msid_raw_len, state->msid_hash);
+    memcpy(state->msid_hash, state->msid_raw, OPAL2_PIN_HASH_LEN);
 
     /* SID = new MSID */
     memcpy(state->sid_hash, state->msid_hash, OPAL2_PIN_HASH_LEN);
@@ -289,6 +257,9 @@ static opal2_status_t handle_revert(opal2_state_t   *state,
     /* Wipe all locking ranges */
     for (int i = 0; i < OPAL2_MAX_RANGES; i++)
         memset(&state->ranges[i], 0, sizeof(state->ranges[i]));
+
+    /* Revert aborts every open session on the TPer. */
+    session_close_all();
 
     /* Reset MBR */
     state->mbr_enable = false;
@@ -372,19 +343,19 @@ static opal2_status_t handle_set_pin_sid(opal2_state_t   *state,
         return OPAL2_ERROR_NOT_AUTHORIZED;
     }
 
-    /* Skip optional Where list */
-    if (tcg_reader_peek(r) == TCG_TOK_START_LIST) {
-        tcg_reader_get_byte(r);
-        tcg_skip_to_end_list(r);
-    }
-
-    /* Values list */
+    /* Parameter list -> Values list (hosts may wrap it in a named Where). */
     if (tcg_reader_peek(r) != TCG_TOK_START_LIST) {
         *out_len = write_error_response(out_buf, out_cap,
                                         METHOD_STATUS_INVALID_PARAMETER);
         return OPAL2_ERROR_INVALID_PARAM;
     }
     tcg_reader_get_byte(r);
+
+    if (!tcg_enter_values_list(r)) {
+        *out_len = write_error_response(out_buf, out_cap,
+                                        METHOD_STATUS_INVALID_PARAMETER);
+        return OPAL2_ERROR_INVALID_PARAM;
+    }
 
     const uint8_t *new_pin     = NULL;
     size_t         new_pin_len = 0;
@@ -394,13 +365,12 @@ static opal2_status_t handle_set_pin_sid(opal2_state_t   *state,
         return OPAL2_ERROR_INVALID_PARAM;
     }
 
-    if (new_pin_len > OPAL2_PIN_MAX_LEN) {
+    if (new_pin_len > OPAL2_PIN_MAX_LEN ||
+        !opal2_store_credential(state->sid_hash, new_pin, new_pin_len)) {
         *out_len = write_error_response(out_buf, out_cap,
                                         METHOD_STATUS_INVALID_PARAMETER);
         return OPAL2_ERROR_INVALID_PARAM;
     }
-
-    opal2_hash_pin(new_pin, new_pin_len, state->sid_hash);
 
     opal2_status_t st = opal2_state_save(state, state_path);
     if (st != OPAL2_OK) {
@@ -466,17 +436,19 @@ static opal2_status_t handle_authenticate(opal2_state_t   *state,
             tcg_reader_get_byte(r);
     }
 
-    /* Map authority UID to expected hash */
-    static const uint8_t uid_sid[8]  = UID_C_PIN_SID;
-    static const uint8_t uid_msid[8] = UID_C_PIN_MSID;
-
+    /* Map authority UID to expected credential. */
     const uint8_t *expected_hash = NULL;
+    bool           is_psid       = false;
     if (memcmp(auth_uid, uid_admin_sp, 8) == 0
-        || memcmp(auth_uid, uid_admin1,  8) == 0
-        || memcmp(auth_uid, uid_sid,     8) == 0) {
+        || memcmp(auth_uid, uid_sid,      8) == 0
+        || memcmp(auth_uid, uid_c_pin_sid, 8) == 0) {
         expected_hash = state->sid_hash;
-    } else if (memcmp(auth_uid, uid_msid, 8) == 0) {
+    } else if (memcmp(auth_uid, uid_c_pin_msid, 8) == 0) {
         expected_hash = state->msid_hash;
+    } else if (memcmp(auth_uid, uid_psid, 8) == 0) {
+        /* PSID is presented in the clear; compare its SHA-256 to psid_hash. */
+        expected_hash = state->psid_hash;
+        is_psid       = true;
     }
 
     if (!expected_hash) {
@@ -485,8 +457,18 @@ static opal2_status_t handle_authenticate(opal2_state_t   *state,
         return OPAL2_ERROR_NOT_AUTHORIZED;
     }
 
-    if (!challenge || !opal2_verify_pin(challenge, challenge_len,
-                                        expected_hash)) {
+    bool ok;
+    if (is_psid) {
+        uint8_t h[OPAL2_PIN_HASH_LEN];
+        opal2_hash_pin(challenge, challenge_len, h);
+        ok = (challenge != NULL) && opal2_verify_pin(h, sizeof(h),
+                                                     expected_hash);
+    } else {
+        ok = (challenge != NULL) && opal2_verify_pin(challenge, challenge_len,
+                                                     expected_hash);
+    }
+
+    if (!ok) {
         *out_len = write_error_response(out_buf, out_cap,
                                         METHOD_STATUS_NOT_AUTHORIZED);
         return OPAL2_ERROR_AUTH;
@@ -570,12 +552,15 @@ opal2_status_t admin_sp_dispatch(opal2_state_t       *state,
         return OPAL2_ERROR_INVALID_METHOD;
     }
 
-    /* ---- Admin SP authority / Admin1 (Authenticate) --------------- */
+    /* ---- Admin SP authority / Admin1 (Authenticate, Revert) ------- */
     if (memcmp(invocation_uid, uid_admin_sp, 8) == 0
         || memcmp(invocation_uid, uid_admin1,   8) == 0) {
         if (memcmp(method_uid, uid_m_authenticate, 8) == 0)
             return handle_authenticate(state, session, r,
                                        out_buf, out_cap, out_len);
+        if (memcmp(method_uid, uid_m_revert, 8) == 0)
+            return handle_revert(state, session, state_path,
+                                 out_buf, out_cap, out_len);
         *out_len = write_error_response(out_buf, out_cap,
                                         METHOD_STATUS_INVALID_FUNCTION);
         return OPAL2_ERROR_INVALID_METHOD;

@@ -34,6 +34,22 @@ find_package(PkgConfig REQUIRED)
 
 pkg_check_modules(GCRYPT REQUIRED libgcrypt)
 pkg_check_modules(CBOR   REQUIRED libcbor)
+pkg_check_modules(FUSE3  fuse3)
+
+if(FUSE3_FOUND)
+    message(STATUS "libfuse3 found: building the CUSE NVMe frontend")
+else()
+    message(STATUS "libfuse3 not found: CUSE NVMe frontend disabled")
+endif()
+
+# Third-party submodules: ublksrv and liburing
+# Include paths for the submodule headers
+set(UBLKSRV_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ublksrv/include)
+set(UBLKSRV_TARGETS_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ublksrv/targets/include)
+set(LIBURING_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/liburing/src/include)
+
+# Pre-built liburing library
+set(LIBURING_LIBRARY ${CMAKE_CURRENT_SOURCE_DIR}/third_party/liburing/src/liburing.a)
 
 # ------------------------------------------------------------------ #
 # Backing store sources (shared between main binary and tests)         #
@@ -66,7 +82,10 @@ set(OPAL2_SOURCES
 add_executable(ublk-opal2
     src/main.c
     src/ublk_handler.c
+    src/ublk_json_stubs.c
     src/nvme_passthrough.c
+    src/nvme_emul.c
+    src/nvme_cuse.c
     src/shadow_mbr.c
     ${OPAL2_SOURCES}
     ${BACKING_SOURCES}
@@ -77,11 +96,20 @@ target_include_directories(ublk-opal2
         src
         ${GCRYPT_INCLUDE_DIRS}
         ${CBOR_INCLUDE_DIRS}
+        ${UBLKSRV_INCLUDE_DIR}
+        ${UBLKSRV_TARGETS_INCLUDE_DIR}
+        ${LIBURING_INCLUDE_DIR}
+        ${FUSE3_INCLUDE_DIRS}
 )
 
 target_link_libraries(ublk-opal2
     PRIVATE
-        ublksrv
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ublksrv/lib/.libs/libublksrv_la-ublksrv.o
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ublksrv/lib/.libs/libublksrv_la-ublksrv_aio.o
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ublksrv/lib/.libs/libublksrv_la-ublksrv_batch.o
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ublksrv/lib/.libs/libublksrv_la-ublksrv_cmd.o
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ublksrv/lib/.libs/libublksrv_la-utils.o
+        ${LIBURING_LIBRARY}
         ${GCRYPT_LIBRARIES}
         ${CBOR_LIBRARIES}
         pthread
@@ -91,7 +119,12 @@ target_compile_definitions(ublk-opal2
     PRIVATE
         BACKING_DEFAULT="${BACKING_DEFAULT}"
         $<$<BOOL:${ENABLE_ENCRYPT}>:ENABLE_ENCRYPT=1>
+        $<$<BOOL:${FUSE3_FOUND}>:HAVE_CUSE=1>
 )
+
+if(FUSE3_FOUND)
+    target_link_libraries(ublk-opal2 PRIVATE ${FUSE3_LIBRARIES})
+endif()
 
 # ------------------------------------------------------------------ #
 # Unit tests                                                           #
@@ -122,6 +155,35 @@ target_link_libraries(test_shadow_mbr
 
 add_test(NAME unit_shadow_mbr COMMAND test_shadow_mbr)
 set_tests_properties(unit_shadow_mbr PROPERTIES LABELS "unit")
+
+# ------------------------------------------------------------------ #
+# OPAL2 engine unit tests                                              #
+# ------------------------------------------------------------------ #
+
+add_executable(test_opal2_engine
+    tests/unit/test_opal2_engine.c
+    ${OPAL2_SOURCES}
+    src/nvme_emul.c
+    src/nvme_passthrough.c
+    src/backing/ram.c
+    src/backing/null.c
+)
+
+target_include_directories(test_opal2_engine
+    PRIVATE
+        src
+        ${GCRYPT_INCLUDE_DIRS}
+        ${CBOR_INCLUDE_DIRS}
+)
+
+target_link_libraries(test_opal2_engine
+    PRIVATE
+        ${GCRYPT_LIBRARIES}
+        ${CBOR_LIBRARIES}
+)
+
+add_test(NAME unit_opal2_engine COMMAND test_opal2_engine)
+set_tests_properties(unit_opal2_engine PROPERTIES LABELS "unit")
 
 # ------------------------------------------------------------------ #
 # Fuzz target (requires -DENABLE_FUZZ=ON)                             #

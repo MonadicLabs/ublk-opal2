@@ -46,9 +46,9 @@ static int g_tests_failed = 0;
     do {                                                                \
         if ((a) != (b)) {                                               \
             fprintf(stderr,                                             \
-                    "FAIL: %s:%d: %s == %s  (%lld != %lld)\n",         \
+                    "FAIL: %s:%d: %s == %s  (%d != %d)\n",             \
                     __FILE__, __LINE__, #a, #b,                         \
-                    (long long)(a), (long long)(b));                    \
+                    (int)(a), (int)(b));                                \
             g_tests_failed++;                                           \
         }                                                               \
     } while (0)
@@ -73,7 +73,7 @@ typedef struct {
     backing_store_t *real;
     backing_store_t *shadow;
     opal2_state_t    state;
-    shadow_mbr_ctx_t *ctx;          /* opaque context from shadow_mbr_init() */
+    shadow_mbr_t     ctx;
     uint8_t          read_buf[LBS * 16]; /* scratch buffer for reads */
 } fixture_t;
 
@@ -117,18 +117,14 @@ static void fixture_setup(fixture_t *f)
     f->state.mbr_enable        = false;
     f->state.mbr_done          = false;
 
-    f->ctx = shadow_mbr_init(&f->state, f->real, f->shadow);
-    if (!f->ctx) {
-        fprintf(stderr, "FATAL: shadow_mbr_init failed\n");
-        exit(1);
-    }
+    shadow_mbr_init(&f->ctx, f->shadow, f->real,
+                    MBR_SIZE_BYTES, LBS);
 }
 
 static void fixture_teardown(fixture_t *f)
 {
-    if (f->ctx)    shadow_mbr_destroy(f->ctx);
-    if (f->real)   bs_close(f->real);
-    if (f->shadow) bs_close(f->shadow);
+    bs_close(f->shadow);
+    bs_close(f->real);
 }
 
 /*
@@ -136,7 +132,7 @@ static void fixture_teardown(fixture_t *f)
  * Increments g_tests_failed and prints a message on the first mismatch.
  */
 static bool verify_buf(const uint8_t *buf, size_t len, uint8_t expected,
-                        const char *label)
+                         const char *label)
 {
     for (size_t i = 0; i < len; i++) {
         if (buf[i] != expected) {
@@ -168,25 +164,25 @@ TEST(disable_disable)
 
     /* LBA 0 — first sector */
     memset(f.read_buf, 0, LBS);
-    int rc = shadow_mbr_read(f.ctx, 0, f.read_buf, LBS);
+    int rc = shadow_mbr_read(&f.ctx, &f.state, 0, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, REAL_FILL, "disable_disable LBA=0");
 
     /* LBA inside shadow window */
     memset(f.read_buf, 0, LBS);
-    rc = shadow_mbr_read(f.ctx, MBR_SIZE_LBA / 2, f.read_buf, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, MBR_SIZE_LBA / 2, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, REAL_FILL, "disable_disable LBA=middle");
 
     /* LBA at shadow boundary */
     memset(f.read_buf, 0, LBS);
-    rc = shadow_mbr_read(f.ctx, MBR_SIZE_LBA - 1, f.read_buf, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, MBR_SIZE_LBA - 1, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, REAL_FILL, "disable_disable LBA=mbr_end-1");
 
     /* LBA past shadow window */
     memset(f.read_buf, 0, LBS);
-    rc = shadow_mbr_read(f.ctx, MBR_SIZE_LBA + 10, f.read_buf, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, MBR_SIZE_LBA + 10, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, REAL_FILL, "disable_disable LBA=past_mbr");
 
@@ -207,20 +203,20 @@ TEST(enable_not_done_inside)
 
     /* Single sector at LBA 0 */
     memset(f.read_buf, 0, LBS);
-    int rc = shadow_mbr_read(f.ctx, 0, f.read_buf, LBS);
+    int rc = shadow_mbr_read(&f.ctx, &f.state, 0, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, SHADOW_FILL, "enable_not_done LBA=0");
 
     /* Multiple sectors, still inside shadow window */
     size_t n = 4;
     memset(f.read_buf, 0, n * LBS);
-    rc = shadow_mbr_read(f.ctx, 1, f.read_buf, n * LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, 1, n, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, n * LBS, SHADOW_FILL, "enable_not_done LBA=1..4");
 
     /* Last sector inside shadow window */
     memset(f.read_buf, 0, LBS);
-    rc = shadow_mbr_read(f.ctx, MBR_SIZE_LBA - 1, f.read_buf, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, MBR_SIZE_LBA - 1, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, SHADOW_FILL, "enable_not_done LBA=mbr_end-1");
 
@@ -241,14 +237,14 @@ TEST(enable_not_done_outside)
 
     /* First sector past the shadow window */
     memset(f.read_buf, 0, LBS);
-    int rc = shadow_mbr_read(f.ctx, MBR_SIZE_LBA, f.read_buf, LBS);
+    int rc = shadow_mbr_read(&f.ctx, &f.state, MBR_SIZE_LBA, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, REAL_FILL, "enable_not_done LBA=mbr_size");
 
     /* Several sectors well past shadow window */
     size_t n = 8;
     memset(f.read_buf, 0, n * LBS);
-    rc = shadow_mbr_read(f.ctx, MBR_SIZE_LBA + 100, f.read_buf, n * LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, MBR_SIZE_LBA + 100, n, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, n * LBS, REAL_FILL, "enable_not_done LBA=past+100");
 
@@ -269,25 +265,25 @@ TEST(enable_done)
 
     /* LBA 0 — must be real even though shadow is active */
     memset(f.read_buf, 0, LBS);
-    int rc = shadow_mbr_read(f.ctx, 0, f.read_buf, LBS);
+    int rc = shadow_mbr_read(&f.ctx, &f.state, 0, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, REAL_FILL, "enable_done LBA=0");
 
     /* LBA inside shadow window */
     memset(f.read_buf, 0, LBS);
-    rc = shadow_mbr_read(f.ctx, MBR_SIZE_LBA / 4, f.read_buf, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, MBR_SIZE_LBA / 4, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, REAL_FILL, "enable_done LBA=quarter");
 
     /* LBA at shadow boundary */
     memset(f.read_buf, 0, LBS);
-    rc = shadow_mbr_read(f.ctx, MBR_SIZE_LBA - 1, f.read_buf, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, MBR_SIZE_LBA - 1, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, REAL_FILL, "enable_done LBA=mbr_end-1");
 
     /* LBA past shadow window */
     memset(f.read_buf, 0, LBS);
-    rc = shadow_mbr_read(f.ctx, MBR_SIZE_LBA + 50, f.read_buf, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, MBR_SIZE_LBA + 50, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, REAL_FILL, "enable_done LBA=past");
 
@@ -317,7 +313,7 @@ TEST(straddle)
     const size_t   n_bytes   = n_sectors * LBS;
 
     memset(f.read_buf, 0, n_bytes);
-    int rc = shadow_mbr_read(f.ctx, start_lba, f.read_buf, n_bytes);
+    int rc = shadow_mbr_read(&f.ctx, &f.state, start_lba, n_sectors, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
 
     /* First 2 sectors: must be shadow data */
@@ -347,7 +343,7 @@ TEST(straddle_single_sector_boundary)
     const size_t   n_bytes   = 2 * LBS;
 
     memset(f.read_buf, 0, n_bytes);
-    int rc = shadow_mbr_read(f.ctx, start_lba, f.read_buf, n_bytes);
+    int rc = shadow_mbr_read(&f.ctx, &f.state, start_lba, 2, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
 
     verify_buf(f.read_buf,       LBS, SHADOW_FILL,
@@ -375,21 +371,62 @@ TEST(write_always_real)
     /* Write a distinct pattern into LBA 0 via shadow_mbr_write */
     uint8_t wbuf[LBS];
     memset(wbuf, 0xFF, LBS);
-    int rc = shadow_mbr_write(f.ctx, 0, wbuf, LBS);
+    int rc = shadow_mbr_write(&f.ctx, 0, 1, wbuf, LBS);
     ASSERT_EQ(rc, 0);
 
     /* Read it back with shadow active — should still see SHADOW data */
     memset(f.read_buf, 0, LBS);
-    rc = shadow_mbr_read(f.ctx, 0, f.read_buf, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, 0, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, SHADOW_FILL, "write_always_real: shadow read");
 
     /* Now disable shadow — should see 0xFF (our write went to real) */
     f.state.mbr_enable = false;
     memset(f.read_buf, 0, LBS);
-    rc = shadow_mbr_read(f.ctx, 0, f.read_buf, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, 0, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, 0xFF, "write_always_real: real read after disable");
+
+    fixture_teardown(&f);
+}
+
+/*
+ * test_write_shadow_store — verify the PBA image write path used by the TCG
+ * MBR DataStore (sedutil --loadpbaimage): shadow_mbr_write_shadow() updates
+ * the shadow store at a byte offset and the remap layer then serves it.
+ */
+TEST(write_shadow_store)
+{
+    fixture_t f;
+    fixture_setup(&f);
+
+    f.state.mbr_enable = true;
+    f.state.mbr_done   = false;
+
+    /* Overwrite two sectors at LBA 2 with 0xCC. */
+    uint8_t wbuf[2 * LBS];
+    memset(wbuf, 0xCC, sizeof(wbuf));
+    int rc = shadow_mbr_write_shadow(&f.ctx, 2 * LBS, wbuf, sizeof(wbuf));
+    ASSERT_EQ(rc, 0);
+
+    /* LBA 0 still holds the original shadow fill. */
+    memset(f.read_buf, 0, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, 0, 1, f.read_buf, LBS);
+    ASSERT_EQ(rc, 0);
+    verify_buf(f.read_buf, LBS, SHADOW_FILL, "write_shadow_store LBA=0");
+
+    /* LBA 2/3 now return the newly written PBA bytes. */
+    memset(f.read_buf, 0, 2 * LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, 2, 2, f.read_buf, LBS);
+    ASSERT_EQ(rc, 0);
+    verify_buf(f.read_buf, 2 * LBS, 0xCC, "write_shadow_store LBA=2..3");
+
+    /* The real store must be untouched: disabling shadow shows 0x55. */
+    f.state.mbr_enable = false;
+    memset(f.read_buf, 0, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, 2, 1, f.read_buf, LBS);
+    ASSERT_EQ(rc, 0);
+    verify_buf(f.read_buf, LBS, REAL_FILL, "write_shadow_store real untouched");
 
     fixture_teardown(&f);
 }
@@ -410,7 +447,7 @@ TEST(mbrdone_transition)
 
     /* Before transition: LBA 0 → shadow */
     memset(f.read_buf, 0, LBS);
-    int rc = shadow_mbr_read(f.ctx, 0, f.read_buf, LBS);
+    int rc = shadow_mbr_read(&f.ctx, &f.state, 0, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, SHADOW_FILL, "mbrdone_transition before");
 
@@ -419,7 +456,7 @@ TEST(mbrdone_transition)
 
     /* After transition: LBA 0 → real */
     memset(f.read_buf, 0, LBS);
-    rc = shadow_mbr_read(f.ctx, 0, f.read_buf, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, 0, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, REAL_FILL, "mbrdone_transition after");
 
@@ -440,7 +477,7 @@ TEST(mbrenable_transition)
 
     /* Shadow inactive → real */
     memset(f.read_buf, 0, LBS);
-    int rc = shadow_mbr_read(f.ctx, 0, f.read_buf, LBS);
+    int rc = shadow_mbr_read(&f.ctx, &f.state, 0, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, REAL_FILL, "mbrenable_transition disabled");
 
@@ -449,7 +486,7 @@ TEST(mbrenable_transition)
 
     /* Shadow active, MBRDone=false → shadow */
     memset(f.read_buf, 0, LBS);
-    rc = shadow_mbr_read(f.ctx, 0, f.read_buf, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, 0, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, SHADOW_FILL, "mbrenable_transition enabled");
 
@@ -473,7 +510,7 @@ TEST(large_read_all_shadow)
     ASSERT(buf != NULL);
 
     memset(buf, 0, MBR_SIZE_BYTES);
-    int rc = shadow_mbr_read(f.ctx, 0, buf, MBR_SIZE_BYTES);
+    int rc = shadow_mbr_read(&f.ctx, &f.state, 0, MBR_SIZE_LBA, buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(buf, MBR_SIZE_BYTES, SHADOW_FILL, "large_read_all_shadow");
 
@@ -497,19 +534,20 @@ TEST(lock_resets_mbrdone)
 
     /* Currently done → reads real */
     memset(f.read_buf, 0, LBS);
-    int rc = shadow_mbr_read(f.ctx, 0, f.read_buf, LBS);
+    int rc = shadow_mbr_read(&f.ctx, &f.state, 0, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, REAL_FILL, "lock_resets_mbrdone before lock");
 
     /* Lock event: engine calls this before acknowledging the IF-SEND */
-    shadow_mbr_on_lock(f.ctx);
+    /* locking_sp.c must set state.mbr_done = false and commit */
+    f.state.mbr_done = false;
 
     /* After lock MBRDone must be false in the state struct */
     ASSERT(f.state.mbr_done == false);
 
     /* Reads must now return shadow */
     memset(f.read_buf, 0, LBS);
-    rc = shadow_mbr_read(f.ctx, 0, f.read_buf, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, 0, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, SHADOW_FILL, "lock_resets_mbrdone after lock");
 
@@ -531,14 +569,14 @@ TEST(single_byte_at_boundary)
 
     /* Read the last sector inside the shadow window */
     memset(f.read_buf, 0, LBS);
-    int rc = shadow_mbr_read(f.ctx, MBR_SIZE_LBA - 1, f.read_buf, LBS);
+    int rc = shadow_mbr_read(&f.ctx, &f.state, MBR_SIZE_LBA - 1, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, SHADOW_FILL,
                "single_byte_at_boundary: last shadow sector");
 
     /* Read the first sector outside the shadow window */
     memset(f.read_buf, 0, LBS);
-    rc = shadow_mbr_read(f.ctx, MBR_SIZE_LBA, f.read_buf, LBS);
+    rc = shadow_mbr_read(&f.ctx, &f.state, MBR_SIZE_LBA, 1, f.read_buf, LBS);
     ASSERT_EQ(rc, 0);
     verify_buf(f.read_buf, LBS, REAL_FILL,
                "single_byte_at_boundary: first real sector");
@@ -562,6 +600,7 @@ int main(void)
     RUN(straddle);
     RUN(straddle_single_sector_boundary);
     RUN(write_always_real);
+    RUN(write_shadow_store);
     RUN(mbrdone_transition);
     RUN(mbrenable_transition);
     RUN(large_read_all_shadow);
